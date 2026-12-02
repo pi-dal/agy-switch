@@ -38,3 +38,16 @@ own accounts, and not to get around usage limits; violations can lead to suspens
 ## Development
 
 Tests (`go test ./...`) use throwaway Keychain services and never touch the real entry.
+
+## Releasing
+
+Push a version tag; CI does the rest:
+
+```sh
+git tag -a v0.2.0 -m "agy-switch 0.2.0" && git push origin v0.2.0
+```
+
+`.github/workflows/release.yml` tests, builds the universal binary (`scripts/release.sh`),
+attaches it to the GitHub release, then updates, audits, installs and tests
+`Formula/agy-switch.rb` in [pi-dal/homebrew-tap](https://github.com/pi-dal/homebrew-tap) before pushing it
+(with the `HOMEBREW_TAP_SSH_KEY` deploy key). Run the workflow manually with a tag for a dry run.
