@@ -1,0 +1,121 @@
+name: Release
+# Push a vX.Y.Z tag: build the universal binary, attach it to the GitHub
+# release, and update Formula/agy-switch.rb in pi-dal/homebrew-tap.
+# Run manually for an existing tag to dry-run (default) or retry a publish.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag, e.g. v0.1.0
+        required: true
+      publish:
+        description: Upload the binary and push the tap (off = dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate tag
+        run: '[[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag: $TAG"; exit 1; }'
+
+      # The workflow's own commit supplies scripts/release.sh, which builds
+      # $TAG in a separate worktree (older tags may predate the script).
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+
+      - name: Test
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build universal binary
+        run: |
+          scripts/release.sh "$TAG"
+          ver=${TAG#v}
+          asset="dist/agy-switch-$ver-darwin-universal.tar.gz"
+          mkdir check && tar -C check -xzf "$asset"
+          lipo -info check/agy-switch | grep -q 'x86_64 arm64'
+          codesign --verify --strict check/agy-switch
+          test "$(check/agy-switch version)" = "agy-switch $ver"
+          {
+            echo "VERSION=$ver"
+            echo "ASSET=$asset"
+            echo "SHA256=$(shasum -a 256 "$asset" | cut -d' ' -f1)"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload to GitHub release
+        if: env.PUBLISH == 'true'
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --verify-tag --title "agy-switch $VERSION" --generate-notes
+          gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+
+      - uses: actions/checkout@v5
+        with:
+          repository: pi-dal/homebrew-tap
+          path: tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+
+      - name: Update formula
+        working-directory: tap
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          f = pathlib.Path("Formula/agy-switch.rb")
+          s = f.read_text()
+          ver, sha = os.environ["VERSION"], os.environ["SHA256"]
+          cur = re.search(r"/download/v([0-9.]+)/", s).group(1)
+          key = lambda v: tuple(map(int, v.split(".")))
+          assert key(ver) >= key(cur), f"refusing to downgrade {cur} -> {ver}"
+          url = (f"https://github.com/pi-dal/agy-switch/releases/download/v{ver}/"
+                 f"agy-switch-{ver}-darwin-universal.tar.gz")
+          s = re.sub(r'^  url ".*"$', f'  url "{url}"', s, count=1, flags=re.M)
+          s = re.sub(r'^  sha256 ".*"$', f'  sha256 "{sha}"', s, count=1, flags=re.M)
+          f.write_text(s)
+          PY
+          git diff
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "agy-switch $VERSION" || echo "formula already up to date"
+
+      - name: Audit, install and test from the updated tap
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+        run: |
+          brew update
+          brew tap --custom-remote pi-dal/tap "file://$PWD/tap"
+          if brew command trust >/dev/null 2>&1; then brew trust pi-dal/tap; fi
+          brew style pi-dal/tap/agy-switch
+          if [ "$PUBLISH" = true ]; then
+            brew audit --strict --online pi-dal/tap/agy-switch
+            brew install pi-dal/tap/agy-switch
+            brew test pi-dal/tap/agy-switch
+            test "$(agy-switch version)" = "agy-switch $VERSION"
+          else
+            brew audit --strict pi-dal/tap/agy-switch
+          fi
+
+      - name: Push tap
+        working-directory: tap
+        run: |
+          if [ "$PUBLISH" = true ]; then git push origin HEAD:main; else git push --dry-run origin HEAD:main; fi
