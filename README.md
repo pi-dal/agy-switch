@@ -18,9 +18,9 @@ How it works
 - Each saved account is a Keychain item under service `agy-switch` (account = email). Non-secret metadata: `~/.config/agy-switch/profiles.json`.
 - All Keychain access goes through `/usr/bin/security` like go-keyring does (same partition, no prompts); secrets are written over stdin, never argv or disk.
 - Before every switch the active credential is snapshotted to its own profile, so tokens refreshed by running sessions are not lost.
-- Fallback files `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/jetski-standalone-oauth-token` are rewritten only if they already exist.
-- Adding an account uses agy's own `/logout` + `/login` (one browser sign-in per account); switching afterwards needs no browser.
-- Running `agy` sessions keep their account until restarted.
+- Fallback files `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/jetski-standalone-oauth-token` are rewritten only if they already exist. Running sessions can rewrite them with a stale identity (new agy sessions then start under the wrong account), so the TUI realigns them with the Keychain login whenever they diverge.
+- Adding an account uses agy's own `/logout` + `/login` (one browser sign-in per account); switching afterwards needs no browser. After agy exits, the new sign-in is polled for up to 30 s and verified in the Keychain before it counts as added, because a running session's token refresh can overwrite the fresh sign-in in the shared credential slot.
+- Running `agy` sessions keep their account until restarted. **Restart them before adding or switching accounts**: they refresh their own identity back into the shared slot on every token expiry and can undo a switch minutes later — including overwriting a brand-new sign-in before it can be saved.
 
 Reference: switching design follows [tyuan511/agy-switcher](https://github.com/tyuan511/agy-switcher) (`ClientCredentials.swift`, `CredentialStorage.swift`).
 

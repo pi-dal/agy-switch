@@ -125,6 +125,50 @@ func TestUseUnknownRemove(t *testing.T) {
 	}
 }
 
+func TestHealFileTargets(t *testing.T) {
+	s, kc := newTestStore(t)
+	must(t, kc.Set(tActive, "antigravity", blob(alice, "a1")))
+	active, err := s.Active()
+	must(t, err)
+
+	// A running session rewrote the fallback file with the wrong identity.
+	must(t, os.WriteFile(s.Cfg.FileTargets[0], payload(bob, "b9"), 0o600))
+	healed, err := s.HealFileTargets(active)
+	must(t, err)
+	if len(healed) != 1 || healed[0] != s.Cfg.FileTargets[0] {
+		t.Fatalf("healed = %v", healed)
+	}
+	if b, _ := os.ReadFile(s.Cfg.FileTargets[0]); string(b) != string(payload(alice, "a1")) {
+		t.Fatal("stale fallback file not realigned with the keychain login")
+	}
+	if _, err := os.Stat(s.Cfg.FileTargets[1]); !os.IsNotExist(err) {
+		t.Fatal("healing must not create absent fallback files")
+	}
+
+	// Already aligned: nothing to heal.
+	healed, err = s.HealFileTargets(active)
+	must(t, err)
+	if len(healed) != 0 {
+		t.Fatalf("healed = %v, want none", healed)
+	}
+}
+
+func TestSavedVerify(t *testing.T) {
+	s, kc := newTestStore(t)
+	if s.Saved(alice) {
+		t.Fatal("Saved must be false before anything is stored")
+	}
+	must(t, kc.Set(tActive, "antigravity", blob(alice, "a1")))
+	_, err := s.SaveActive()
+	must(t, err)
+	if !s.Saved(alice) {
+		t.Fatal("Saved must be true after SaveActive")
+	}
+	if s.Saved(bob) {
+		t.Fatal("Saved must be false for an account never stored")
+	}
+}
+
 func TestParsePlainJSON(t *testing.T) {
 	c, err := ParseCredential(string(payload(alice, "x")))
 	must(t, err)

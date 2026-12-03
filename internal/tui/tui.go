@@ -67,6 +67,7 @@ type (
 		err       error
 		running   int
 		autoSaved string
+		healed    int
 	}
 	opMsg struct {
 		text string
@@ -76,6 +77,36 @@ type (
 	clearMsg  int
 	agyExited struct{ err error }
 )
+
+// saveNewSignIn reads the active login after the add-account agy run exits.
+//
+// Why the retry loop: running agy sessions refresh their own identity back
+// into the single shared credential slot when their token expires. That
+// overwrite can land after the user's /login but before agy exits, so the
+// first read here can see the *previous* account even though the sign-in
+// succeeded. The overwriting session just refreshed, so its next refresh is
+// an hour out — polling briefly almost always recovers the new account.
+func saveNewSignIn(s *agy.Store, prev string) (string, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		c, err := s.SaveActive()
+		if err != nil {
+			return "", fmt.Errorf("no sign-in found after agy exited: %w", err)
+		}
+		if c.Email != prev {
+			// Write-verify: the credential must actually be retrievable from the
+			// store before we call the account added.
+			if s.Saved(c.Email) {
+				return "Added " + c.Email + ". It is now the active account.", nil
+			}
+			return "", fmt.Errorf("the sign-in of %s could not be saved to the keychain", c.Email)
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("still signed in as %s after 30s, so no account was added. If other agy sessions are running, one of them may have overwritten the sign-in — restart them and try again", c.Email)
+		}
+		time.Sleep(1500 * time.Millisecond)
+	}
+}
 
 type model struct {
 	store  *agy.Store
@@ -138,12 +169,21 @@ func (m *model) loadCmd() tea.Cmd {
 		var snap snapshotMsg
 		snap.active, snap.activeErr = s.Active()
 		snap.profiles, snap.err = s.Profiles()
-		if snap.err == nil && snap.active != nil && !has(snap.profiles, snap.active.Email) {
-			if c, err := s.SaveActive(); err != nil {
-				snap.err = err
-			} else {
-				snap.autoSaved = c.Email
-				snap.profiles, snap.err = s.Profiles()
+		if snap.err == nil && snap.active != nil {
+			// Running agy sessions refresh their own identity in place and can
+			// leave fallback token files disagreeing with the keychain login;
+			// new sessions read those files and start under the wrong account.
+			// The keychain is the source of truth, so realign the files.
+			if healed, err := s.HealFileTargets(snap.active); err == nil {
+				snap.healed = len(healed)
+			}
+			if !has(snap.profiles, snap.active.Email) {
+				if c, err := s.SaveActive(); err != nil {
+					snap.err = err
+				} else {
+					snap.autoSaved = c.Email
+					snap.profiles, snap.err = s.Profiles()
+				}
 			}
 		}
 		snap.running = RunningAgy()
@@ -236,8 +276,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.profiles = msg.profiles
 		m.clampSel()
-		if msg.autoSaved != "" {
-			return m, m.setStatus("Saved new sign-in "+msg.autoSaved, false)
+		var note string
+		switch {
+		case msg.autoSaved != "" && msg.healed > 0:
+			note = fmt.Sprintf("Saved new sign-in %s · realigned %d stale token file(s)", msg.autoSaved, msg.healed)
+		case msg.autoSaved != "":
+			note = "Saved new sign-in " + msg.autoSaved
+		case msg.healed > 0:
+			note = fmt.Sprintf("Realigned %d stale token file(s) with the active login", msg.healed)
+		}
+		if note != "" && note != m.status { // skip duplicates from the 3s poll
+			return m, m.setStatus(note, false)
 		}
 		return m, nil
 
@@ -271,14 +320,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.execing = false
 		prev := m.prevEmail
 		return m, m.run("Reading the new sign-in", func() (string, error) {
-			c, err := m.store.SaveActive()
-			if err != nil {
-				return "", fmt.Errorf("no sign-in found after agy exited: %w", err)
-			}
-			if c.Email == prev {
-				return "", fmt.Errorf("still signed in as %s, so no account was added. Run /logout, then /login in agy", c.Email)
-			}
-			return "Added " + c.Email + ". It is now the active account.", nil
+			return saveNewSignIn(m.store, prev)
 		})
 
 	case tea.KeyMsg:

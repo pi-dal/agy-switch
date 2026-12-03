@@ -220,12 +220,8 @@ func (s *Store) Use(email string) (*Credential, error) {
 	if now == nil || now.Email != email {
 		return nil, errors.New("switch did not take effect (keychain read-back mismatch)")
 	}
-	for _, f := range s.Cfg.FileTargets {
-		if _, err := os.Stat(f); err == nil {
-			if err := atomicWrite(f, target.JSON, 0o600); err != nil {
-				return now, fmt.Errorf("keychain switched but %s not updated: %w", f, err)
-			}
-		}
+	if err := s.SyncFileTargets(target); err != nil {
+		return now, fmt.Errorf("keychain switched but fallback file not updated: %w", err)
 	}
 	if idx, err := s.load(); err == nil {
 		p := idx.Profiles[email]
@@ -234,6 +230,55 @@ func (s *Store) Use(email string) (*Credential, error) {
 		_ = s.dump(idx) // metadata only; the switch itself already succeeded
 	}
 	return now, nil
+}
+
+// SyncFileTargets rewrites existing fallback files with c's plain JSON.
+// Files that do not exist are never created. The returned error names the
+// first file that could not be written; the caller decides how fatal that is.
+func (s *Store) SyncFileTargets(c *Credential) error {
+	for _, f := range s.Cfg.FileTargets {
+		if _, err := os.Stat(f); err == nil {
+			if err := atomicWrite(f, c.JSON, 0o600); err != nil {
+				return fmt.Errorf("%s: %w", f, err)
+			}
+		}
+	}
+	return nil
+}
+
+// FileTargetEmails returns the account email of each existing fallback file.
+// Files that are missing or unreadable as agy credentials are omitted.
+func (s *Store) FileTargetEmails() map[string]string {
+	out := map[string]string{}
+	for _, f := range s.Cfg.FileTargets {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		if c, err := ParseCredential(string(b)); err == nil {
+			out[f] = c.Email
+		}
+	}
+	return out
+}
+
+// HealFileTargets repairs fallback files whose email disagrees with the
+// keychain login. agy refreshes tokens in place and (re)creates these files
+// from whichever identity a running session holds, so after a switch they can
+// silently diverge from the keychain; new sessions then read them and start
+// under the wrong account. Returns the healed files.
+func (s *Store) HealFileTargets(active *Credential) ([]string, error) {
+	var healed []string
+	for f, email := range s.FileTargetEmails() {
+		if email == active.Email {
+			continue
+		}
+		if err := atomicWrite(f, active.JSON, 0o600); err != nil {
+			return healed, fmt.Errorf("heal %s: %w", f, err)
+		}
+		healed = append(healed, f)
+	}
+	return healed, nil
 }
 
 // SetLabel sets a short display name for a saved account (empty clears it).
@@ -249,6 +294,12 @@ func (s *Store) SetLabel(email, label string) error {
 	p.Label = label
 	idx.Profiles[email] = p
 	return s.dump(idx)
+}
+
+// Saved verifies that a retrievable credential for email exists in the store.
+func (s *Store) Saved(email string) bool {
+	_, err := s.saved(email)
+	return err == nil
 }
 
 func (s *Store) saved(email string) (*Credential, error) {
