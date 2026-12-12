@@ -22,6 +22,21 @@ TUI keys include `enter` switch, `1-9` switch by visible number, `e` label, `d` 
 
 Use `agy login` or `agy login --no-browser` to sign in. To change accounts manually, save your current login first, then use `agy logout` and `agy login`. Run `agy-switch save` after signing in. The TUI also picks up new accounts automatically every three seconds.
 
+## Menu bar app
+
+[Agy Switch Bar](https://github.com/pi-dal/agy-switch/releases/tag/bar-v0.1.0) is an independent macOS 13+ app for Intel and Apple Silicon. Install it with Homebrew and open it from Applications.
+
+```sh
+brew install --cask pi-dal/tap/agy-switch-bar
+open -a "Agy Switch Bar"
+```
+
+Click the two arrows in the menu bar. The checkmark identifies the account for new sessions. Choose another saved account to switch. Sign in with `agy login` in Terminal and choose **Save Current Account** to save a new login. The app has no Dock icon or main window. **Open at Login** is optional.
+
+The app shares the CLI's Keychain items, labels and quota cache. It runs without the `agy-switch` executable. It reads local state when the menu opens and only runs `agy usage --json` when you choose **Check Quota**. Hover over another account for its last reading. **Show Full Emails** reveals masked addresses for this launch.
+
+The initial app release is ad-hoc signed and has not been notarized by Apple. macOS may block its first launch. Only install releases you trust.
+
 ## Check remaining quota
 
 ```sh
@@ -78,7 +93,9 @@ own accounts, and not to get around usage limits; violations can lead to suspens
 
 Tests (`go test ./...`) use throwaway Keychain services and never touch the real entry.
 
-## Releasing
+The menu bar app uses MyGo in a separate Go module. On macOS with Go 1.27.3+ and the Command Line Tools, run `(cd menubar && go test ./...)` and `scripts/build-bar.sh 0.1.0` to build the universal app and ZIP in `dist/menubar/`. Menu bar releases use separate `bar-vX.Y.Z` tags and the `agy-switch-bar` cask. Keep the CLI release marked latest.
+
+## Releasing the CLI
 
 Push a version tag; CI does the rest:
 
