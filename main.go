@@ -2,8 +2,11 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime"
 
 	"github.com/pi-dal/agy-switch/internal/agy"
@@ -16,96 +19,124 @@ var version = "dev"
 const usage = `agy-switch: switch the Google account used by agy (Antigravity CLI)
 
 usage:
-  agy-switch              interactive TUI
-  agy-switch list         list saved accounts (* = active)
-  agy-switch save         save the currently signed-in account
-  agy-switch use EMAIL    switch to a saved account
-  agy-switch rm EMAIL     forget a saved account
-  agy-switch label EMAIL [TEXT]  set (or clear) an account's label
-  agy-switch version      print the version
+  agy-switch                     interactive TUI
+  agy-switch list [--json]       list accounts (* = active)
+  agy-switch save                save the current login
+  agy-switch use ACCOUNT         switch to a saved account
+  agy-switch label ACCOUNT [TEXT] set or clear a label
+  agy-switch rm ACCOUNT          forget a saved account
+  agy-switch usage [--cached] [--json]  check current quota or show all saved readings
+  agy-switch start [AGY ARGS]    launch agy with restart support
+  agy-switch run ACCOUNT [AGY ARGS]  switch then launch agy
+  agy-switch restart ACCOUNT     resume this conversation on normal exit from agy
+  agy-switch version             print the version
+
+ACCOUNT is an email, label, unique prefix, list number or next.
 `
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() > 0 {
+			os.Exit(exit.ExitCode())
+		}
 		fmt.Fprintln(os.Stderr, "agy-switch:", err)
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
-	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
-		fmt.Println("agy-switch", version)
-		return nil
-	}
-	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-		fmt.Print(usage)
-		return nil
+	if len(args) == 1 {
+		switch args[0] {
+		case "version", "--version":
+			fmt.Println("agy-switch", version)
+			return nil
+		case "-h", "--help", "help":
+			fmt.Print(usage)
+			return nil
+		}
 	}
 	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("only macOS is supported (agy keeps credentials in the Keychain)")
+		return errors.New("only macOS is supported (agy keeps credentials in the Keychain)")
 	}
 	s := agy.New()
 	if len(args) == 0 {
 		return tui.Run(s)
 	}
-	switch cmd := args[0]; {
-	case cmd == "list" || cmd == "ls":
-		active, err := s.Active()
-		if err != nil {
-			return err
+	cmd, args := args[0], args[1:]
+	switch cmd {
+	case "list", "ls", "usage":
+		flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		asJSON := flags.Bool("json", false, "print JSON")
+		var cached bool
+		if cmd == "usage" {
+			flags.BoolVar(&cached, "cached", false, "read all cached quotas offline")
 		}
-		ps, err := s.Profiles()
-		if err != nil {
-			return err
-		}
-		for _, p := range ps {
-			mark := " "
-			if active != nil && active.Email == p.Email {
-				mark = "*"
+		if err := flags.Parse(args); err != nil {
+			if err == flag.ErrHelp {
+				return nil
 			}
-			fmt.Printf("%s %s\t%s\tlast used %s\n", mark, p.Email, p.Label, orDash(p.LastUsed))
+			return err
 		}
-	case cmd == "save":
+		if flags.NArg() != 0 {
+			break
+		}
+		if cmd == "usage" {
+			return usageReport(s, cached, *asJSON)
+		}
+		return listAccounts(s, *asJSON)
+	case "save":
+		if len(args) != 0 {
+			break
+		}
 		c, err := s.SaveActive()
 		if err != nil {
 			return err
 		}
 		fmt.Println("saved", c.Email)
-	case cmd == "use" && len(args) == 2:
-		c, err := s.Use(args[1])
+		return nil
+	case "use", "rm", "remove", "label":
+		if len(args) != 1 && !(cmd == "label" && len(args) == 2) {
+			break
+		}
+		email, err := s.Resolve(args[0])
 		if err != nil {
 			return err
 		}
-		fmt.Println("switched to", c.Email)
-		if n := tui.RunningAgy(); n > 0 {
-			fmt.Printf("note: %d running agy session(s) keep their current account until restarted\n", n)
+		switch cmd {
+		case "use":
+			if _, err := s.Use(email); err != nil {
+				return err
+			}
+			fmt.Println("switched to", email)
+			if n := tui.RunningAgy(); n > 0 {
+				fmt.Printf("note: %d running agy session(s) keep their current account until restarted\n", n)
+			}
+		case "rm", "remove":
+			if err := s.Remove(email); err != nil {
+				return err
+			}
+			fmt.Println("forgot", email)
+		case "label":
+			label := ""
+			if len(args) == 2 {
+				label = args[1]
+			}
+			if err := s.SetLabel(email, label); err != nil {
+				return err
+			}
+			fmt.Println("labelled", email)
 		}
-	case (cmd == "rm" || cmd == "remove") && len(args) == 2:
-		if err := s.Remove(args[1]); err != nil {
-			return err
+		return nil
+	case "start":
+		return supervise(s, "", args)
+	case "run":
+		if len(args) > 0 && args[0] != "" {
+			return supervise(s, args[0], args[1:])
 		}
-		fmt.Println("forgot", args[1])
-	case cmd == "label" && (len(args) == 2 || len(args) == 3):
-		label := ""
-		if len(args) == 3 {
-			label = args[2]
+	case "restart":
+		if len(args) == 1 {
+			return requestRestart(s, args[0])
 		}
-		if err := s.SetLabel(args[1], label); err != nil {
-			return err
-		}
-		fmt.Println("labelled", args[1])
-	case cmd == "-h" || cmd == "--help" || cmd == "help":
-		fmt.Print(usage)
-	default:
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
 	}
-	return nil
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
+	return errors.New(usage)
 }

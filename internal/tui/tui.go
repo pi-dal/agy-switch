@@ -4,6 +4,7 @@ package tui
 import (
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,9 +43,6 @@ var (
 	sKey    = lipgloss.NewStyle().Foreground(cMuted).Width(11)
 )
 
-// addScript prints the official sign-in steps, then hands the terminal to agy.
-const addScript = `printf '\nagy-switch: add an account (official sign-in)\n  1. in agy, run /logout (skip if agy asks you to sign in)\n  2. run /login and sign in with the other Google account\n  3. quit agy to return here; the new account is saved automatically\n\n'; exec "$0"`
-
 const pollEvery = 3 * time.Second
 
 // ---------------------------------------------------------------- model
@@ -56,7 +54,6 @@ const (
 	modeFilter
 	modeLabel
 	modeConfirmForget
-	modeConfirmAdd
 )
 
 type (
@@ -66,60 +63,26 @@ type (
 		profiles  []agy.Profile
 		err       error
 		running   int
-		autoSaved string
-		healed    int
+		note      string
 	}
 	opMsg struct {
 		text string
 		err  error
 	}
-	tickMsg   struct{}
-	clearMsg  int
-	agyExited struct{ err error }
+	tickMsg  struct{}
+	clearMsg int
 )
 
-// saveNewSignIn reads the active login after the add-account agy run exits.
-//
-// Why the retry loop: running agy sessions refresh their own identity back
-// into the single shared credential slot when their token expires. That
-// overwrite can land after the user's /login but before agy exits, so the
-// first read here can see the *previous* account even though the sign-in
-// succeeded. The overwriting session just refreshed, so its next refresh is
-// an hour out — polling briefly almost always recovers the new account.
-func saveNewSignIn(s *agy.Store, prev string) (string, error) {
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		c, err := s.SaveActive()
-		if err != nil {
-			return "", fmt.Errorf("no sign-in found after agy exited: %w", err)
-		}
-		if c.Email != prev {
-			// Write-verify: the credential must actually be retrievable from the
-			// store before we call the account added.
-			if s.Saved(c.Email) {
-				return "Added " + c.Email + ". It is now the active account.", nil
-			}
-			return "", fmt.Errorf("the sign-in of %s could not be saved to the keychain", c.Email)
-		}
-		if time.Now().After(deadline) {
-			return "", fmt.Errorf("still signed in as %s after 30s, so no account was added. If other agy sessions are running, one of them may have overwritten the sign-in — restart them and try again", c.Email)
-		}
-		time.Sleep(1500 * time.Millisecond)
-	}
-}
-
 type model struct {
-	store  *agy.Store
-	agyBin string
-	keys   keyMap
-	help   help.Model
-	spin   spinner.Model
-	input  textinput.Model
+	store *agy.Store
+	keys  keyMap
+	help  help.Model
+	spin  spinner.Model
+	input textinput.Model
 
 	width, height int
 	loaded        bool
 	loading       bool
-	execing       bool
 
 	active    *agy.Credential
 	activeErr error
@@ -135,16 +98,15 @@ type model struct {
 	status    string
 	statusErr bool
 	statusSeq int
-	prevEmail string
 }
 
 // Run starts the TUI.
 func Run(s *agy.Store) error {
-	_, err := tea.NewProgram(newModel(s, "agy"), tea.WithAltScreen()).Run()
+	_, err := tea.NewProgram(newModel(s), tea.WithAltScreen()).Run()
 	return err
 }
 
-func newModel(s *agy.Store, agyBin string) *model {
+func newModel(s *agy.Store) *model {
 	in := textinput.New()
 	in.Prompt = ""
 	in.CharLimit = 40
@@ -154,7 +116,7 @@ func newModel(s *agy.Store, agyBin string) *model {
 	h.Styles.FullKey = sMuted.Bold(true)
 	h.Styles.ShortDesc, h.Styles.FullDesc = sMuted, sMuted
 	h.Styles.ShortSeparator, h.Styles.FullSeparator = sRule, sRule
-	return &model{store: s, agyBin: agyBin, keys: newKeys(), help: h, spin: sp, input: in, loading: true}
+	return &model{store: s, keys: newKeys(), help: h, spin: sp, input: in, loading: true}
 }
 
 func (m *model) Init() tea.Cmd { return tea.Batch(m.loadCmd(), tick()) }
@@ -170,18 +132,18 @@ func (m *model) loadCmd() tea.Cmd {
 		snap.active, snap.activeErr = s.Active()
 		snap.profiles, snap.err = s.Profiles()
 		if snap.err == nil && snap.active != nil {
-			// Running agy sessions refresh their own identity in place and can
-			// leave fallback token files disagreeing with the keychain login;
-			// new sessions read those files and start under the wrong account.
-			// The keychain is the source of truth, so realign the files.
-			if healed, err := s.HealFileTargets(snap.active); err == nil {
-				snap.healed = len(healed)
+			// Running sessions sometimes leave stale fallback files behind.
+			healed, err := s.HealFileTargets(snap.active)
+			if err != nil {
+				snap.err = err
+			} else if len(healed) > 0 {
+				snap.note = fmt.Sprintf("Realigned %d stale token file(s)", len(healed))
 			}
-			if !has(snap.profiles, snap.active.Email) {
+			if !slices.ContainsFunc(snap.profiles, func(p agy.Profile) bool { return p.Email == snap.active.Email }) {
 				if c, err := s.SaveActive(); err != nil {
 					snap.err = err
 				} else {
-					snap.autoSaved = c.Email
+					snap.note = "Saved new sign-in " + c.Email
 					snap.profiles, snap.err = s.Profiles()
 				}
 			}
@@ -249,15 +211,6 @@ func (m *model) clearFilter() {
 
 func (m *model) isActive(email string) bool { return m.active != nil && m.active.Email == email }
 
-func has(ps []agy.Profile, email string) bool {
-	for _, p := range ps {
-		if p.Email == email {
-			return true
-		}
-	}
-	return false
-}
-
 // ---------------------------------------------------------------- update
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -276,22 +229,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.profiles = msg.profiles
 		m.clampSel()
-		var note string
-		switch {
-		case msg.autoSaved != "" && msg.healed > 0:
-			note = fmt.Sprintf("Saved new sign-in %s · realigned %d stale token file(s)", msg.autoSaved, msg.healed)
-		case msg.autoSaved != "":
-			note = "Saved new sign-in " + msg.autoSaved
-		case msg.healed > 0:
-			note = fmt.Sprintf("Realigned %d stale token file(s) with the active login", msg.healed)
+		if msg.activeErr != nil {
+			return m, m.setStatus(msg.activeErr.Error(), true)
 		}
-		if note != "" && note != m.status { // skip duplicates from the 3s poll
-			return m, m.setStatus(note, false)
+		if msg.note != "" && msg.note != m.status {
+			return m, m.setStatus(msg.note, false)
 		}
 		return m, nil
 
 	case tickMsg:
-		if !m.loading && m.busy == "" && !m.execing {
+		if !m.loading && m.busy == "" {
 			m.loading = true
 			return m, tea.Batch(m.loadCmd(), tick())
 		}
@@ -315,13 +262,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = ""
 		}
 		return m, nil
-
-	case agyExited:
-		m.execing = false
-		prev := m.prevEmail
-		return m, m.run("Reading the new sign-in", func() (string, error) {
-			return saveNewSignIn(m.store, prev)
-		})
 
 	case tea.KeyMsg:
 		return m, m.onKey(msg)
@@ -389,21 +329,6 @@ func (m *model) onKey(msg tea.KeyMsg) tea.Cmd {
 			return "Forgot " + email, m.store.Remove(email)
 		})
 
-	case modeConfirmAdd:
-		m.mode = modeList
-		if msg.String() != "y" {
-			return m.setStatus("", false)
-		}
-		m.prevEmail = ""
-		if m.active != nil {
-			if _, err := m.store.SaveActive(); err != nil {
-				return m.setStatus(err.Error(), true)
-			}
-			m.prevEmail = m.active.Email
-		}
-		m.execing = true
-		c := exec.Command("/bin/sh", "-c", addScript, m.agyBin)
-		return tea.ExecProcess(c, func(err error) tea.Msg { return agyExited{err} })
 	}
 
 	// modeList
@@ -425,6 +350,9 @@ func (m *model) onKey(msg tea.KeyMsg) tea.Cmd {
 		m.clearFilter()
 		return nil
 	case key.Matches(msg, k.Refresh):
+		if m.busy != "" || m.loading {
+			return nil
+		}
 		m.loading = true
 		return tea.Batch(m.setStatus("Refreshed", false), m.loadCmd())
 	case key.Matches(msg, k.Filter):
@@ -450,6 +378,14 @@ func (m *model) onKey(msg tea.KeyMsg) tea.Cmd {
 		return m.switchTo(vis[i-1].Email)
 	case key.Matches(msg, k.Switch) && ok:
 		return m.switchTo(p.Email)
+	case key.Matches(msg, k.Usage):
+		if !ok || !m.isActive(p.Email) {
+			return m.setStatus("Select the signed-in account to refresh quota", true)
+		}
+		return m.run("Checking quota", func() (string, error) {
+			email, _, err := m.store.RefreshUsage()
+			return "Updated quota for " + email, err
+		})
 	case key.Matches(msg, k.Save):
 		return m.run("Saving the current login", func() (string, error) {
 			c, err := m.store.SaveActive()
@@ -458,9 +394,6 @@ func (m *model) onKey(msg tea.KeyMsg) tea.Cmd {
 			}
 			return "Saved the current login of " + c.Email, nil
 		})
-	case key.Matches(msg, k.Add):
-		m.mode = modeConfirmAdd
-		return nil
 	case key.Matches(msg, k.Label) && ok:
 		m.mode, m.target = modeLabel, p.Email
 		m.input.SetValue(p.Label)
@@ -540,16 +473,16 @@ func (m *model) headerView(w int) string {
 
 	var line2 string
 	switch {
-	case m.activeErr != nil:
+	case m.activeErr != nil && m.active == nil:
 		line2 = sBad.Render("Can't read agy's login: " + m.activeErr.Error())
 	case !m.loaded:
 		line2 = sMuted.Render("Signed in as …")
 	case m.active == nil:
-		line2 = sMuted.Render("Signed in as ") + sWarn.Render("nobody") + sMuted.Render(" · press n to sign in")
+		line2 = sMuted.Render("Signed in as ") + sWarn.Render("nobody") + sMuted.Render(" · run agy login to sign in")
 	default:
 		line2 = sMuted.Render("Signed in as ") + sGood.Bold(true).Render(m.active.Email)
 	}
-	lines := []string{line1, ansi.Truncate(line2, w, "…")}
+	lines := []string{ansi.Truncate(line1, w, "…"), ansi.Truncate(line2, w, "…")}
 	if m.running > 0 {
 		lines = append(lines, ansi.Truncate(sWarn.Render(fmt.Sprintf(
 			"%d agy %s running · restart them to pick up a switch",
@@ -595,7 +528,7 @@ func (m *model) listLines(w, h int) []string {
 		return append(lines,
 			sMuted.Render("No saved accounts yet."),
 			sMuted.Render("Accounts you sign in to in agy are saved here"),
-			sMuted.Render("automatically. Press n to add one via /login."))
+			sMuted.Render("automatically. Run agy login to sign in."))
 	case len(vis) == 0:
 		return append(lines, sMuted.Render(fmt.Sprintf("Nothing matches “%s”. Press esc to clear the filter.", m.filter)))
 	}
@@ -667,16 +600,32 @@ func (m *model) detailLines(w int) []string {
 	if p.LastUsed != "" {
 		used = relTime(p.LastUsed) + sMuted.Render("  "+p.LastUsed)
 	}
-	return []string{
+	lines := []string{
 		sBold.Render(ansi.Truncate(p.Email, w, "…")),
 		ansi.Truncate(label, w, "…"),
 		"",
 		kv("Status", status),
+	}
+	if p.Usage != nil {
+		lines = append(lines, kv("Quota", sMuted.Render("checked "+relTime(p.Usage.CheckedAt.Local().Format(agy.TimeLayout)))))
+		for _, l := range p.Usage.Limits {
+			group := strings.TrimSuffix(strings.TrimSuffix(l.Group, " Models"), " models")
+			group = strings.ReplaceAll(group, "Claude and GPT", "Claude/GPT")
+			line := fmt.Sprintf("%3.0f%%  %-10s %s", l.Remaining*100, group, l.Window)
+			if !l.Reset.IsZero() {
+				line += " · " + l.Reset.Local().Format("Jan 2 15:04")
+			}
+			lines = append(lines, ansi.Truncate(line, w, "…"))
+		}
+	} else if m.isActive(p.Email) {
+		lines = append(lines, kv("Quota", sMuted.Render("Press u to check")))
+	}
+	return append(lines,
 		kv("Last used", used),
 		kv("Saved", relTime(p.SavedAt)+sMuted.Render("  "+p.SavedAt)),
 		kv("Sign-in", orDash(p.AuthMethod)),
 		kv("Stored in", sMuted.Render("login Keychain, service "+m.store.Cfg.StoreService)),
-	}
+	)
 }
 
 func (m *model) footerView(w int) string {
@@ -688,8 +637,6 @@ func (m *model) footerView(w int) string {
 		line = sMuted.Render("Label for "+m.target+": ") + m.input.View() + sMuted.Render("   enter save · esc cancel")
 	case modeConfirmForget:
 		line = sWarn.Render("Forget "+m.target+"?") + sMuted.Render("  y removes its saved login · other keys keep it")
-	case modeConfirmAdd:
-		line = sWarn.Render("Add an account via agy's /logout + /login?") + sMuted.Render("  y open agy · other keys cancel")
 	default:
 		switch {
 		case m.status == "":

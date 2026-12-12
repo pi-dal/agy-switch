@@ -4,25 +4,63 @@ TUI + CLI to switch the Google account used by the Antigravity CLI (`agy`) on ma
 
 ```sh
 brew install pi-dal/tap/agy-switch
-agy-switch            # TUI
-agy-switch list | save | use EMAIL | rm EMAIL | label EMAIL [TEXT]
+agy-switch                       # interactive TUI
+agy login                        # sign in with the official agy CLI
+agy-switch save                  # archive the current agy login
+agy-switch list [--json]         # * marks the active account
+agy-switch label 1 work          # use a short name, omit it to clear
+agy-switch use work
+agy-switch rm ACCOUNT            # forget a saved login
 ```
 
-TUI keys: `enter` switch · `1-9` quick switch · `n` add account · `e` label · `d` forget ·
-`s` save current · `/` filter · `r` refresh · `?` all keys · `q` quit.
-The view refreshes every 3 s, so a sign-in made in agy (`/login`) appears and is saved automatically.
+Accounts can be selected by email, label, unique prefix, one-based list number or `next`.
+The list is sorted by email. Use an email or label in scripts since numbers can change.
+Ambiguous matches fail. New labels must be unique, ignoring case. Numbers and `next` are reserved.
 
-How it works
+TUI keys include `enter` switch, `1-9` switch by visible number, `e` label, `d` forget,
+`s` save, `/` filter, `r` refresh, `u` check quota, `?` all keys and `q` quit.
+
+Use `agy login` or `agy login --no-browser` to sign in. To change accounts manually, save your current login first, then use `agy logout` and `agy login`. Run `agy-switch save` after signing in. The TUI also picks up new accounts automatically every three seconds.
+
+## Check remaining quota
+
+```sh
+agy-switch usage                 # query the current login via agy usage --json
+agy-switch usage --cached        # offline, last reading for each saved account
+agy-switch usage --cached --json
+```
+
+Only an explicit check runs the official quota command. Select the active account and press
+`u` in the TUI to refresh it. Other accounts show their last reading with its age. Quota checks
+never rotate accounts. A change of identity detected during the query discards the reading.
+Only the group, window, remaining fraction, reset time and check time are cached.
+
+## Resume a conversation after switching
+
+```sh
+agy-switch start                 # launch agy with the current login
+agy-switch run work              # switch first, then launch agy
+agy-switch restart personal      # run from inside the launched agy conversation
+```
+
+`start` and `run` forward extra arguments to the first launch. A restart queues one request
+in a private temporary directory and requires `ANTIGRAVITY_CONVERSATION_ID`. Exit agy normally
+to switch and resume via `agy --conversation=ID`. The wrapper waits for a successful exit,
+leaves other processes alone and never replays the original prompt or permission flags.
+The destination account must be able to open the conversation. If the agy sandbox prevents
+the request, exit and use `agy-switch run personal --conversation=ID` from your terminal.
+
+## How it works
 - agy's login lives in the login Keychain: service `gemini`, account `antigravity`,
   value `go-keyring-base64:<base64 JSON {token, auth_method, id_token_email}>`. The Antigravity desktop app shares it.
 - Each saved account is a Keychain item under service `agy-switch` (account = email). Non-secret metadata: `~/.config/agy-switch/profiles.json`.
-- All Keychain access goes through `/usr/bin/security` like go-keyring does (same partition, no prompts); secrets are written over stdin, never argv or disk.
+- Keychain access goes through `/usr/bin/security` like go-keyring does. Writes pass the secret through stdin to keep it out of process arguments.
 - Before every switch the active credential is snapshotted to its own profile, so tokens refreshed by running sessions are not lost.
-- Fallback files `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/jetski-standalone-oauth-token` are rewritten only if they already exist. Running sessions can rewrite them with a stale identity (new agy sessions then start under the wrong account), so the TUI realigns them with the Keychain login whenever they diverge.
-- Adding an account uses agy's own `/logout` + `/login` (one browser sign-in per account); switching afterwards needs no browser. After agy exits, the new sign-in is polled for up to 30 s and verified in the Keychain before it counts as added, because a running session's token refresh can overwrite the fresh sign-in in the shared credential slot.
+- Fallback files `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/jetski-standalone-oauth-token` are rewritten only if they already exist. Running sessions can rewrite them with a stale identity (new agy sessions then start under the wrong account), so the TUI realigns them with the Keychain login when the accounts diverge.
 - Running `agy` sessions keep their account until restarted. **Restart them before adding or switching accounts**: they refresh their own identity back into the shared slot on every token expiry and can undo a switch minutes later — including overwriting a brand-new sign-in before it can be saved.
 
-Reference: switching design follows [tyuan511/agy-switcher](https://github.com/tyuan511/agy-switcher) (`ClientCredentials.swift`, `CredentialStorage.swift`).
+Session restart was inspired by [missuo/agyx](https://github.com/missuo/agyx).
+The original switching design follows [tyuan511/agy-switcher](https://github.com/tyuan511/agy-switcher) (`ClientCredentials.swift`, `CredentialStorage.swift`).
 
 ## Terms of use
 
@@ -31,7 +69,8 @@ agy-switch is not affiliated with or endorsed by Google, and account switching i
 The [Google Antigravity Additional Terms](https://antigravity.google/terms) prohibit using Antigravity
 credentials (such as OAuth tokens) in third-party software outside the official Antigravity runtime, and
 sharing or pooling entitlements across multiple users. agy-switch never sends tokens anywhere and never calls
-Google: it only moves agy's own login between Keychain items, and agy is the only program that uses them.
+Google directly. It copies login credentials locally.
+Only the official agy executable uses them for network requests.
 The terms do not settle whether that counts as "using" credentials. Use it at your own risk, only with your
 own accounts, and not to get around usage limits; violations can lead to suspension of Antigravity access.
 

@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -102,6 +104,7 @@ type Profile struct {
 	AuthMethod string `json:"auth_method"`
 	SavedAt    string `json:"saved_at"`
 	LastUsed   string `json:"last_used,omitempty"`
+	Usage      *Usage `json:"usage,omitempty"`
 }
 
 // TimeLayout is the format of Profile.SavedAt and Profile.LastUsed (local time).
@@ -120,6 +123,30 @@ type Store struct {
 }
 
 func New() *Store { return &Store{KC: SecurityCLI{}, Cfg: DefaultConfig()} }
+
+// Serialize index and Keychain changes across TUI and CLI processes.
+// agy itself doesn't use this lock, so switches also recheck the active value.
+func (s *Store) lock() (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(s.Cfg.IndexPath), 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(s.Cfg.IndexPath+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < 20; i++ {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	f.Close()
+	return nil, fmt.Errorf("another agy-switch operation may be in progress: %w", err)
+}
 
 func (s *Store) load() (*index, error) {
 	idx := &index{Profiles: map[string]Profile{}}
@@ -170,6 +197,11 @@ func (s *Store) Active() (*Credential, error) {
 
 // SaveActive snapshots the signed-in account into the store.
 func (s *Store) SaveActive() (*Credential, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	c, err := s.Active()
 	if err != nil {
 		return nil, err
@@ -177,39 +209,58 @@ func (s *Store) SaveActive() (*Credential, error) {
 	if c == nil {
 		return nil, errors.New("agy is not signed in")
 	}
-	if err := s.KC.Set(s.Cfg.StoreService, c.Email, c.Raw); err != nil {
-		return nil, err
-	}
 	idx, err := s.load()
 	if err != nil {
 		return nil, err
 	}
-	p := idx.Profiles[c.Email] // keep label and last-used
-	p.AuthMethod, p.SavedAt = c.AuthMethod, stamp()
-	idx.Profiles[c.Email] = p
-	return c, s.dump(idx)
+	return c, s.save(idx, c)
 }
 
-// Use makes the saved account email the active agy login.
+func (s *Store) save(idx *index, c *Credential) error {
+	if err := s.KC.Set(s.Cfg.StoreService, c.Email, c.Raw); err != nil {
+		return err
+	}
+	p := idx.Profiles[c.Email]
+	p.AuthMethod, p.SavedAt = c.AuthMethod, stamp()
+	idx.Profiles[c.Email] = p
+	return s.dump(idx)
+}
+
+// Use makes a saved account the active agy login.
 func (s *Store) Use(email string) (*Credential, error) {
-	if _, err := s.saved(email); err != nil {
+	unlock, err := s.lock()
+	if err != nil {
 		return nil, err
 	}
-	// Running agy sessions refresh tokens in place, so the active slot holds the
-	// freshest copy of its account: snapshot it before overwriting.
-	if cur, err := s.Active(); err != nil {
+	defer unlock()
+	idx, err := s.load()
+	if err != nil {
 		return nil, err
-	} else if cur != nil {
-		if _, err := s.SaveActive(); err != nil {
-			return nil, err
-		}
+	}
+	cur, err := s.Active()
+	if err != nil {
+		return nil, err
 	}
 	target, err := s.saved(email)
 	if err != nil {
 		return nil, err
 	}
-	// Keychain first, then fallback files, so a client watching the files never
-	// sees new files while the keychain still holds the old token.
+	if cur != nil {
+		// Archive the actual observed credential before any overwrite.
+		if err := s.save(idx, cur); err != nil {
+			return nil, err
+		}
+		if cur.Email == email {
+			target = cur
+		}
+	}
+	again, err := s.Active()
+	if err != nil {
+		return nil, err
+	}
+	if (again == nil) != (cur == nil) || (cur != nil && again.Raw != cur.Raw) {
+		return nil, errors.New("login changed during switch, retry")
+	}
 	if err := s.KC.Set(s.Cfg.ActiveService, s.Cfg.ActiveAccount, target.Raw); err != nil {
 		return nil, err
 	}
@@ -220,14 +271,14 @@ func (s *Store) Use(email string) (*Credential, error) {
 	if now == nil || now.Email != email {
 		return nil, errors.New("switch did not take effect (keychain read-back mismatch)")
 	}
-	if err := s.SyncFileTargets(target); err != nil {
-		return now, fmt.Errorf("keychain switched but fallback file not updated: %w", err)
+	p := idx.Profiles[email]
+	p.LastUsed = stamp()
+	idx.Profiles[email] = p
+	if saveErr := s.dump(idx); saveErr != nil {
+		return now, fmt.Errorf("keychain switched but metadata not updated: %w", saveErr)
 	}
-	if idx, err := s.load(); err == nil {
-		p := idx.Profiles[email]
-		p.LastUsed = stamp()
-		idx.Profiles[email] = p
-		_ = s.dump(idx) // metadata only; the switch itself already succeeded
+	if syncErr := s.SyncFileTargets(now); syncErr != nil {
+		return now, fmt.Errorf("keychain switched but fallback file not updated: %w", syncErr)
 	}
 	return now, nil
 }
@@ -283,6 +334,11 @@ func (s *Store) HealFileTargets(active *Credential) ([]string, error) {
 
 // SetLabel sets a short display name for a saved account (empty clears it).
 func (s *Store) SetLabel(email, label string) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	idx, err := s.load()
 	if err != nil {
 		return err
@@ -290,6 +346,10 @@ func (s *Store) SetLabel(email, label string) error {
 	p, ok := idx.Profiles[email]
 	if !ok {
 		return fmt.Errorf("no saved account %s", email)
+	}
+	label = strings.TrimSpace(label)
+	if err := checkLabel(idx, email, label); err != nil {
+		return err
 	}
 	p.Label = label
 	idx.Profiles[email] = p
@@ -322,11 +382,16 @@ func (s *Store) saved(email string) (*Credential, error) {
 
 // Remove forgets a saved account (does not touch the active login).
 func (s *Store) Remove(email string) error {
-	if err := s.KC.Delete(s.Cfg.StoreService, email); err != nil {
+	unlock, err := s.lock()
+	if err != nil {
 		return err
 	}
+	defer unlock()
 	idx, err := s.load()
 	if err != nil {
+		return err
+	}
+	if err := s.KC.Delete(s.Cfg.StoreService, email); err != nil {
 		return err
 	}
 	delete(idx.Profiles, email)
