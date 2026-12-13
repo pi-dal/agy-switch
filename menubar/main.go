@@ -1,6 +1,6 @@
 //go:build darwin
 
-// Agy Switch Bar uses the shared local store. Opening the menu is read-only.
+// Agy Switch Bar is a menu-only frontend to agy-switch.
 package main
 
 import (
@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/pi-dal/agy-switch/internal/agy"
 )
 
 const name = "Agy Switch Bar"
@@ -24,7 +23,6 @@ var icon []byte
 
 type bar struct {
 	tray       *mygo.Tray
-	store      *agy.Store
 	busy       bool
 	tracking   bool
 	fullEmails bool
@@ -39,12 +37,12 @@ func main() {
 	}
 	// Finder launches apps without the user's interactive shell configuration.
 	home, _ := os.UserHomeDir()
-	dirs := []string{os.Getenv("PATH"), "/opt/homebrew/bin", "/usr/local/bin"}
+	dirs := []string{os.Getenv("PATH"), "/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/opt/agy-switch/bin", "/usr/local/opt/agy-switch/bin"}
 	if home != "" {
 		dirs = append(dirs, filepath.Join(home, ".local/bin"), filepath.Join(home, ".local/share/mise/installs/agy/latest"), filepath.Join(home, ".local/share/mise/shims"))
 	}
 	os.Setenv("PATH", strings.Join(dirs, ":"))
-	b := &bar{store: agy.New()}
+	b := &bar{}
 	mygo.App.SetName(name)
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	if !mygo.App.RequestSingleInstanceLock() {
@@ -80,19 +78,25 @@ func (b *bar) open() {
 		return
 	}
 	b.tracking = true
-	defer func() { b.tracking = false }()
-	// Read at click time so changes from agy and the CLI appear without polling.
-	menu := b.menu()
-	b.tray.SetMenu(menu)
-	b.tray.PopUpMenu()
-	if b.tray != nil {
-		b.tray.SetMenu(nil)
-	}
+	go func() {
+		state, err := readStatus()
+		mygo.RunOnMain(func() {
+			defer func() { b.tracking = false }()
+			if b.tray == nil {
+				return
+			}
+			b.tray.SetMenu(b.menu(state, err))
+			b.tray.PopUpMenu()
+			if b.tray != nil {
+				b.tray.SetMenu(nil)
+			}
+		})
+	}()
 }
 
 // Keep account operations off AppKit's main thread. Feedback lives in the
 // status item after macOS dismisses the menu, including when a command fails.
-func (b *bar) perform(label, done string, fn func() error) {
+func (b *bar) perform(label, done, command string, args ...string) {
 	if b.busy {
 		return
 	}
@@ -103,14 +107,14 @@ func (b *bar) perform(label, done string, fn func() error) {
 	b.tray.SetTitle(" …")
 	b.tray.SetToolTip(b.status)
 	go func() {
-		err := fn()
+		err := callCLI(nil, command, args...)
 		mygo.RunOnMain(func() {
 			b.busy = false
 			if b.tray == nil {
 				return
 			}
 			if err != nil {
-				b.status = err.Error()
+				b.status = b.errorText(err)
 				b.tray.SetTitle(" !")
 				b.tray.SetToolTip(b.status)
 				return

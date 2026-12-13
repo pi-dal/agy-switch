@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a standalone, universal menu bar app. No CLI installation is required.
+# Build the universal menu bar frontend. Homebrew supplies the CLI at runtime.
 set -euo pipefail
 version=${1:-0.0.0}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'usage: scripts/build-bar.sh [X.Y.Z]' >&2; exit 2; }

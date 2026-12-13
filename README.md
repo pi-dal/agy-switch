@@ -24,7 +24,7 @@ Use `agy login` or `agy login --no-browser` to sign in. To change accounts manua
 
 ## Menu bar app
 
-[Agy Switch Bar](https://github.com/pi-dal/agy-switch/releases/tag/bar-v0.1.0) is an independent macOS 13+ app for Intel and Apple Silicon. Install it with Homebrew and open it from Applications.
+[Agy Switch Bar](https://github.com/pi-dal/agy-switch/releases/tag/bar-v0.2.0) is a macOS 13+ menu bar frontend for Intel and Apple Silicon. Homebrew installs the `agy-switch` CLI as a dependency. Both the menu and terminal use the same executable.
 
 ```sh
 brew install --cask pi-dal/tap/agy-switch-bar
@@ -33,9 +33,11 @@ open -a "Agy Switch Bar"
 
 Click the two arrows in the menu bar. The checkmark identifies the account for new sessions. Choose another saved account to switch. Sign in with `agy login` in Terminal and choose **Save Current Account** to save a new login. The app has no Dock icon or main window. **Open at Login** is optional.
 
-The app shares the CLI's Keychain items, labels and quota cache. It runs without the `agy-switch` executable. It reads local state when the menu opens and only runs `agy usage --json` when you choose **Check Quota**. Hover over another account for its last reading. **Show Full Emails** reveals masked addresses for this launch.
+The menu calls `agy-switch status --json` when opened. Only the CLI reads or writes account data. Choose **Check Quota** to request a fresh reading via the CLI, or hover over an account for its cached quota. In **Manage Accounts**, select an account to edit its label or forget an inactive login. **Show Full Emails** reveals masked addresses for this launch.
 
-The initial app release is ad-hoc signed and has not been notarized by Apple. macOS may block its first launch. Only install releases you trust.
+The app needs `agy-switch` 0.4.0 or later. If Homebrew kept an older CLI, run `brew update && brew upgrade pi-dal/tap/agy-switch`. For a manual ZIP install, first run `brew install pi-dal/tap/agy-switch`. The menu starts no daemon and does not bundle a second copy of the CLI.
+
+The app is ad-hoc signed and has not been notarized by Apple. macOS may block its first launch. Only install releases you trust.
 
 ## CLI JSON interface
 
@@ -99,7 +101,7 @@ own accounts, and not to get around usage limits; violations can lead to suspens
 
 Tests (`go test ./...`) use throwaway Keychain services and never touch the real entry.
 
-The menu bar app uses MyGo in a separate Go module. On macOS with Go 1.27.3+ and the Command Line Tools, run `(cd menubar && go test ./...)` and `scripts/build-bar.sh 0.1.0` to build the universal app and ZIP in `dist/menubar/`. Menu bar releases use separate `bar-vX.Y.Z` tags and the `agy-switch-bar` cask. Keep the CLI release marked latest.
+The menu bar app uses MyGo in a separate Go module. To run against local changes, build the CLI with `go build -o agy-switch .` in the repository root, then run `(cd menubar && PATH="$PWD/..:$PATH" go run .)`. On macOS with Go 1.27.3+ and the Command Line Tools, run `(cd menubar && go test ./...)` and `scripts/build-bar.sh 0.2.0` to build the universal app and ZIP in `dist/menubar/`. Menu bar releases use separate `bar-vX.Y.Z` tags and the `agy-switch-bar` cask. Keep the CLI release marked latest.
 
 ## Releasing the CLI
 

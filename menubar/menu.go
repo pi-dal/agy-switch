@@ -3,14 +3,12 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/pi-dal/agy-switch/internal/agy"
 )
 
 func info(label, subtitle string) *mygo.MenuItem {
@@ -36,7 +34,13 @@ func (b *bar) email(address string) string {
 	return string(r[:2]) + "•••" + string(r[len(r)-1:]) + "@" + domain
 }
 
-func (b *bar) menu() *mygo.Menu {
+var addressPattern = regexp.MustCompile(`[^\s/()<>:,]+@[^\s/()<>:,]+`)
+
+func (b *bar) errorText(err error) string {
+	return addressPattern.ReplaceAllStringFunc(err.Error(), b.email)
+}
+
+func (b *bar) menu(state snapshot, err error) *mygo.Menu {
 	var items []*mygo.MenuItem
 	if b.status != "" {
 		if b.busy {
@@ -49,19 +53,13 @@ func (b *bar) menu() *mygo.Menu {
 		}
 		items = append(items, mygo.Separator())
 	}
-	active, err := b.store.Active()
-	profiles, listErr := b.store.Profiles()
-	if err == nil {
-		err = listErr
-	}
 	if err != nil {
-		items = append(items, info("Accounts unavailable", err.Error()))
+		items = append(items, info("Accounts unavailable", b.errorText(err)))
 	} else {
-		current := ""
-		if active != nil {
-			current = active.Email
+		items = append(items, b.accounts(state.Active, state.Accounts)...)
+		if len(state.Accounts) > 0 {
+			items = append(items, b.manage(state))
 		}
-		items = append(items, b.accounts(current, profiles)...)
 	}
 	items = append(items, mygo.Separator())
 	show := action("Show Full Emails", func() { b.fullEmails = !b.fullEmails })
@@ -79,10 +77,10 @@ func (b *bar) menu() *mygo.Menu {
 	return mygo.NewMenu(items)
 }
 
-func (b *bar) accounts(current string, profiles []agy.Profile) []*mygo.MenuItem {
+func (b *bar) accounts(current string, profiles []account) []*mygo.MenuItem {
 	var items []*mygo.MenuItem
 	var saved bool
-	var usage *agy.Usage
+	var usage *reading
 	if current == "" {
 		items = append(items, info("Signed out", "Run agy login in Terminal to sign in."))
 	}
@@ -108,7 +106,7 @@ func (b *bar) accounts(current string, profiles []agy.Profile) []*mygo.MenuItem 
 			if selected {
 				return
 			}
-			b.perform("Switching account", "Switched", func() error { _, err := b.store.Use(p.Email); return err })
+			b.perform("Switching account", "Switched", "use", p.Email)
 		})
 		row.Type, row.Checked, row.Subtitle = mygo.MenuItemRadio, selected, detail
 		row.Disabled = b.busy
@@ -119,7 +117,7 @@ func (b *bar) accounts(current string, profiles []agy.Profile) []*mygo.MenuItem 
 	}
 	if current != "" && !saved {
 		item := action("Save Current Account", func() {
-			b.perform("Saving account", "Saved", func() error { _, err := b.store.SaveActive(); return err })
+			b.perform("Saving account", "Saved", "save")
 		})
 		item.Subtitle = b.email(current)
 		item.Disabled = b.busy
@@ -142,13 +140,7 @@ func (b *bar) accounts(current string, profiles []agy.Profile) []*mygo.MenuItem 
 			}
 		}
 		check := action("Check Quota", func() {
-			b.perform("Checking quota", "Updated", func() error {
-				if _, err := exec.LookPath("agy"); err != nil {
-					return errors.New("Install Antigravity CLI to check quota.")
-				}
-				_, _, err := b.store.RefreshUsage()
-				return err
-			})
+			b.perform("Checking quota", "Updated", "usage")
 		})
 		check.Disabled = b.busy
 		items = append(items, check)
@@ -156,7 +148,7 @@ func (b *bar) accounts(current string, profiles []agy.Profile) []*mygo.MenuItem 
 	return items
 }
 
-func quotaText(u *agy.Usage) string {
+func quotaText(u *reading) string {
 	lines := []string{"Remaining at " + u.CheckedAt.Local().Format(time.DateTime)}
 	for _, l := range u.Limits {
 		lines = append(lines, fmt.Sprintf("%s · %s · %.0f%%", l.Group, l.Window, l.Remaining*100))

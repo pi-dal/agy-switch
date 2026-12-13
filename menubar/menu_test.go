@@ -6,14 +6,12 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/pi-dal/agy-switch/internal/agy"
 )
 
 func TestAccountMenu(t *testing.T) {
 	b := &bar{}
-	p := agy.Profile{Email: "alice@example.com", Label: "Work", Usage: &agy.Usage{CheckedAt: time.Now(), Limits: []agy.Limit{{Group: "Gemini", Window: "5h", Remaining: 0.42}}}}
-	items := b.accounts(p.Email, []agy.Profile{p, {Email: "personal@example.com"}})
+	p := account{Email: "alice@example.com", Label: "Work", Usage: &reading{CheckedAt: time.Now(), Limits: []limit{{Group: "Gemini", Window: "5h", Remaining: 0.42}}}}
+	items := b.accounts(p.Email, []account{p, {Email: "personal@example.com"}})
 	if !items[0].Checked || items[1].Checked || items[0].Label != "Work" || strings.Contains(items[0].Subtitle, "alice") {
 		t.Fatal("active account or email masking is wrong")
 	}
