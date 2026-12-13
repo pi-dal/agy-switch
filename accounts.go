@@ -8,7 +8,21 @@ import (
 	"github.com/pi-dal/agy-switch/internal/agy"
 )
 
-func listAccounts(s *agy.Store, asJSON bool) error {
+// status returns only public metadata. Never marshal an agy.Credential.
+type accountRow struct {
+	Number int    `json:"number"`
+	Email  string `json:"email"`
+	Active bool   `json:"active"`
+	agy.Profile
+}
+
+type accountStatus struct {
+	API      int          `json:"api_version"`
+	Active   string       `json:"active"`
+	Accounts []accountRow `json:"accounts"`
+}
+
+func listAccounts(s *agy.Store, status, asJSON bool) error {
 	active, err := s.Active()
 	if err != nil {
 		return err
@@ -17,33 +31,40 @@ func listAccounts(s *agy.Store, asJSON bool) error {
 	if err != nil {
 		return err
 	}
-	type row struct {
-		Number int    `json:"number"`
-		Email  string `json:"email"`
-		Active bool   `json:"active"`
-		agy.Profile
+	result := accountStatus{API: 1, Accounts: make([]accountRow, 0, len(ps))}
+	if active != nil {
+		result.Active = active.Email
 	}
-	rows := make([]row, 0, len(ps))
+	if status && !asJSON {
+		if active == nil {
+			fmt.Println("signed out")
+		} else {
+			fmt.Println("signed in as", result.Active)
+		}
+	}
 	for i, p := range ps {
-		r := row{i + 1, p.Email, active != nil && active.Email == p.Email, p}
+		row := accountRow{i + 1, p.Email, result.Active == p.Email, p}
 		if asJSON {
-			rows = append(rows, r)
+			result.Accounts = append(result.Accounts, row)
 			continue
 		}
 		mark := " "
-		if r.Active {
+		if row.Active {
 			mark = "*"
 		}
 		used := p.LastUsed
 		if used == "" {
 			used = "-"
 		}
-		fmt.Printf("%s %d  %s\t%s\tlast used %s\n", mark, r.Number, p.Email, p.Label, used)
+		fmt.Printf("%s %d  %s\t%s\tlast used %s\n", mark, row.Number, p.Email, p.Label, used)
 	}
-	if asJSON {
-		return json.NewEncoder(os.Stdout).Encode(rows)
+	if !asJSON {
+		return nil
 	}
-	return nil
+	if status {
+		return json.NewEncoder(os.Stdout).Encode(result)
+	}
+	return json.NewEncoder(os.Stdout).Encode(result.Accounts)
 }
 
 func usageReport(s *agy.Store, cached, asJSON bool) error {

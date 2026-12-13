@@ -37,6 +37,12 @@ The app shares the CLI's Keychain items, labels and quota cache. It runs without
 
 The initial app release is ad-hoc signed and has not been notarized by Apple. macOS may block its first launch. Only install releases you trust.
 
+## CLI JSON interface
+
+Use `agy-switch status --json` for a read-only snapshot. The response contains `api_version` (currently 1), `active` (the signed-in email, or an empty string when signed out), and `accounts` (the same array as `list --json`, including cached usage). The current login may be absent from the saved accounts. Credentials are excluded.
+
+`save`, `use`, `label` and `rm` accept `--json` and return the affected `email`. To target the exact address from a snapshot, run e.g. `agy-switch use --json --exact -- EMAIL`. Put literal arguments after `--`. JSON commands write a single result to stdout on success. Failures exit nonzero with `{"error":{"code":"…","message":"…"}}` on stderr.
+
 ## Check remaining quota
 
 ```sh
