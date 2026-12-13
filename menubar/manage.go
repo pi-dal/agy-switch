@@ -11,7 +11,7 @@ import (
 )
 
 func (b *bar) manage(s snapshot) *mygo.MenuItem {
-	manage := &mygo.MenuItem{Label: "Manage Accounts", Disabled: b.busy}
+	manage := &mygo.MenuItem{Label: "Manage Accounts", Disabled: b.busy()}
 	for i, p := range s.Accounts {
 		title := fmt.Sprintf("%d. %s", i+1, b.email(p.Email))
 		if p.Label != "" {
@@ -19,7 +19,7 @@ func (b *bar) manage(s snapshot) *mygo.MenuItem {
 		}
 		edit := action("Edit Label…", func() {
 			if label, ok := promptLabel(title, p.Label); ok && label != p.Label {
-				b.perform("Saving label", "Saved", "label", p.Email, label)
+				b.perform("label", p.Email, label)
 			}
 		})
 		forget := action("Forget Account…", func() {
@@ -29,7 +29,7 @@ func (b *bar) manage(s snapshot) *mygo.MenuItem {
 				Buttons: []string{"Cancel", "Forget"}, DestructiveButtons: []int{1},
 			})
 			if err == nil && result.Button == 1 {
-				b.perform("Forgetting account", "Forgotten", "rm", p.Email)
+				b.perform("rm", p.Email)
 			}
 		})
 		forget.Disabled = p.Email == s.Active

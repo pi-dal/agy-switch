@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <!-- The eyes cut through the silhouette so AppKit can tint the template. -->
+  <path id="fish" fill-rule="evenodd" d="M9 8Q24 -2 34 9Q35 10 34 11Q24 21 9 12L2 16Q1 16 1.5 14L3.4 10L1.5 5Q1 3 3 4ZM24.5 9A1.7 1.7 0 1 0 27.9 9A1.7 1.7 0 1 0 24.5 9Z"/>
+  <use href="#fish" transform="rotate(180 18 18)"/>
+</svg>

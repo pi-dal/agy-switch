@@ -3,22 +3,48 @@
 package main
 
 import (
-	"strings"
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
-func TestAccountMenu(t *testing.T) {
-	b := &bar{}
-	p := account{Email: "alice@example.com", Label: "Work", Usage: &reading{CheckedAt: time.Now(), Limits: []limit{{Group: "Gemini", Window: "5h", Remaining: 0.42}}}}
-	items := b.accounts(p.Email, []account{p, {Email: "personal@example.com"}})
-	if !items[0].Checked || items[1].Checked || items[0].Label != "Work" || strings.Contains(items[0].Subtitle, "alice") {
-		t.Fatal("active account or email masking is wrong")
+func TestAccountPanel(t *testing.T) {
+	work := account{Email: "alice@example.com", Label: "Work", Usage: &reading{CheckedAt: time.Now(), Limits: []limit{{Group: "Gemini", Window: "5h", Remaining: 0.42}}}}
+	home := account{Email: "alex@example.com", Usage: &reading{CheckedAt: time.Now(), Limits: []limit{{Group: "Gemini", Window: "Week", Remaining: 0.87}}}}
+	b := &bar{state: snapshot{Active: work.Email, Accounts: []account{work, home}}}
+	view := ui.NewTester(b.view, panelWidth, 480)
+	check := func(labels ...string) {
+		t.Helper()
+		view.Frame()
+		for _, label := range labels {
+			if _, ok := view.Find(label); !ok {
+				t.Fatalf("missing %q", label)
+			}
+		}
 	}
-	if items[len(items)-2].Badge != "42%" || items[len(items)-1].Label != "Check Quota" {
-		t.Fatal("expected cached reading and manual refresh")
+	check("Work", "In use", "Switch", "42%", "87%", b.email(home.Email))
+	if _, ok := view.Find(work.Email); ok {
+		t.Fatal("unmasked email")
 	}
-	if rows := b.accounts("", nil); len(rows) != 1 || !strings.Contains(rows[0].Subtitle, "agy login") {
-		t.Fatal("missing native login guidance")
+	b.command, b.target = "use", home.Email
+	check("In use", "Switching…")
+	b.finish(b.state, errors.New("Failed for "+home.Email), nil)
+	check("Failed for "+b.email(home.Email), "Switch")
+	if b.state.Active != work.Email {
+		t.Fatal("failed switch moved selection")
 	}
+	b.command, b.target = "use", home.Email
+	next := b.state
+	next.Active = home.Email
+	b.finish(next, nil, nil)
+	check("In use", "Switch")
+	active, _ := view.Find("In use")
+	other, _ := view.Find("Switch")
+	if active.Y <= other.Y {
+		t.Fatal("selection didn't move in place")
+	}
+	b.state = snapshot{Accounts: []account{}}
+	check("Run agy login in Terminal to sign in.")
 }

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1024" height="1024">
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#fffdf3"/>
+      <stop offset="1" stop-color="#f3e6cc"/>
+    </linearGradient>
+    <linearGradient id="vermilion" x2="0.35" y2="1">
+      <stop stop-color="#ed6746"/>
+      <stop offset="1" stop-color="#c63b2b"/>
+    </linearGradient>
+    <linearGradient id="indigo" x2="0.35" y2="1">
+      <stop stop-color="#183347"/>
+      <stop offset="1" stop-color="#376784"/>
+    </linearGradient>
+    <path id="tile" d="M64 12 C90 12 98 12 107 21 S116 38 116 64 116 98 107 107 90 116 64 116 30 116 21 107 12 90 12 64 12 30 21 21 38 12 64 12Z"/>
+    <g id="fish">
+      <path d="M43 44C37 39 31 34 24 33Q22 33 23 36L28 46Q29 48 28 50L23 60Q22 63 25 62C32 60 39 55 44 51C53 56 63 61 77 60C89 60 98 55 104 47Q106 44 103 41C94 32 81 29 70 31C64 27 57 26 50 27Q48 27 49 29L55 36C51 38 47 41 43 44Z"/>
+      <path d="M79 32Q71 45 81 59" fill="none" stroke="#fff3de" stroke-width="2.8"/>
+      <circle cx="90" cy="41.5" r="3.2" fill="#fff6e0"/>
+      <g fill="none" stroke="#fff3de" stroke-linecap="round" stroke-width="2.2">
+        <path d="M63 39q4 3.5 1 7M54 44q4 3.5 1 7M65 50q3 2.5 1 5"/>
+      </g>
+    </g>
+  </defs>
+  <use href="#tile" fill="#473621" opacity=".12" transform="translate(0 1.8)"/>
+  <use href="#tile" fill="url(#paper)" stroke="#c0a878" stroke-opacity=".5" stroke-width=".55"/>
+  <use href="#fish" fill="url(#vermilion)"/>
+  <use href="#fish" fill="url(#indigo)" transform="rotate(180 64 64)"/>
+</svg>

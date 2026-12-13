@@ -5,29 +5,32 @@ package main
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 const name = "Agy Switch Bar"
 
 var version = "dev"
 
+//go:generate go run assets/generate.go
+
 //go:embed assets/status.png
 var icon []byte
 
 type bar struct {
-	tray       *mygo.Tray
-	busy       bool
-	tracking   bool
-	fullEmails bool
-	status     string
-	generation int
+	tray                 *mygo.Tray
+	panel                *mygo.Window
+	state                snapshot
+	fullEmails           bool
+	command, target      string
+	actionErr, statusErr error
 }
 
 func main() {
@@ -59,7 +62,14 @@ func main() {
 		}
 		b.tray = t
 		t.OnClick(b.open)
-		t.OnRightClick(b.open)
+		t.OnRightClick(func() {
+			t.SetMenu(b.menu())
+			t.PopUpMenu()
+			if b.tray != nil {
+				t.SetMenu(nil)
+			}
+		})
+		b.perform("status")
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		if b.tray != nil {
@@ -74,61 +84,101 @@ func main() {
 }
 
 func (b *bar) open() {
-	if b.tray == nil || b.tracking {
+	if b.tray == nil {
 		return
 	}
-	b.tracking = true
+	if b.panel != nil {
+		b.panel.Close()
+		return
+	}
+	b.panel = mygo.NewFlyout(mygo.FlyoutOptions{
+		Tray: b.tray, Placement: mygo.PlacementBottom, Gap: 4,
+		Width: panelWidth, Height: b.height(), CornerRadius: 15, Shadow: true,
+		Focusable: true, Content: ui.View(b.view),
+	})
+	b.panel.OnClosed(func() { b.panel = nil })
+	b.perform("status")
+}
+
+func (b *bar) busy() bool { return b.command != "" }
+
+// One trip at a time, including the confirmation read. Closing the panel
+// never cancels a switch or lets an older status overwrite its result.
+func (b *bar) perform(command string, args ...string) {
+	if b.busy() {
+		return
+	}
+	b.command = command
+	if command != "status" {
+		b.actionErr = nil
+	}
+	if command == "use" {
+		b.target = args[0]
+	}
+	b.update()
 	go func() {
-		state, err := readStatus()
-		mygo.RunOnMain(func() {
-			defer func() { b.tracking = false }()
-			if b.tray == nil {
-				return
-			}
-			b.tray.SetMenu(b.menu(state, err))
-			b.tray.PopUpMenu()
-			if b.tray != nil {
-				b.tray.SetMenu(nil)
-			}
-		})
+		var err error
+		if command != "status" {
+			err = callCLI(nil, command, args...)
+		}
+		state, statusErr := readStatus()
+		mygo.RunOnMain(func() { b.finish(state, err, statusErr) })
 	}()
 }
 
-// Keep account operations off AppKit's main thread. Feedback lives in the
-// status item after macOS dismisses the menu, including when a command fails.
-func (b *bar) perform(label, done, command string, args ...string) {
-	if b.busy {
+func (b *bar) finish(state snapshot, err, statusErr error) {
+	if b.command == "use" && err == nil && statusErr == nil && state.Active != b.target {
+		err = errors.New("The active account changed. Try switching again.")
+	}
+	if b.command != "status" {
+		b.actionErr = err
+	}
+	b.state, b.statusErr = state, statusErr
+	b.command, b.target = "", ""
+	b.update()
+}
+
+func (b *bar) update() {
+	if b.panel != nil {
+		if _, h := b.panel.Size(); h != b.height() {
+			b.panel.SetSize(panelWidth, b.height())
+		}
+		b.panel.Invalidate()
+	}
+	if b.tray == nil {
 		return
 	}
-	b.busy = true
-	b.generation++
-	generation := b.generation
-	b.status = label + "…"
-	b.tray.SetTitle(" …")
-	b.tray.SetToolTip(b.status)
-	go func() {
-		err := callCLI(nil, command, args...)
-		mygo.RunOnMain(func() {
-			b.busy = false
-			if b.tray == nil {
-				return
+	title, tip := "", name
+	if p := b.active(); p != nil {
+		tip = b.email(p.Email)
+		if p.Usage != nil && len(p.Usage.Limits) > 0 {
+			low := 1.0
+			for _, l := range p.Usage.Limits {
+				low = min(low, l.Remaining)
 			}
-			if err != nil {
-				b.status = b.errorText(err)
-				b.tray.SetTitle(" !")
-				b.tray.SetToolTip(b.status)
-				return
-			}
-			b.status = ""
-			b.tray.SetTitle(" " + done)
-			b.tray.SetToolTip(name)
-			time.AfterFunc(2500*time.Millisecond, func() {
-				mygo.RunOnMain(func() {
-					if b.tray != nil && b.generation == generation {
-						b.tray.SetTitle("")
-					}
-				})
-			})
-		})
-	}()
+			title = fmt.Sprintf(" %.0f%%", low*100)
+			tip += " · Cached quota at " + p.Usage.CheckedAt.Local().Format("Jan 2, 15:04")
+		}
+	}
+	if err := b.problem(); err != nil {
+		title, tip = " !", b.errorText(err)
+	}
+	b.tray.SetTitle(title)
+	b.tray.SetToolTip(tip)
+}
+
+func (b *bar) active() *account {
+	for i, p := range b.state.Accounts {
+		if p.Email == b.state.Active {
+			return &b.state.Accounts[i]
+		}
+	}
+	return nil
+}
+
+func (b *bar) problem() error {
+	if b.statusErr != nil {
+		return b.statusErr
+	}
+	return b.actionErr
 }

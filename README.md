@@ -1,6 +1,12 @@
-# agy-switch
+<p align="center">
+  <img src="menubar/assets/AppIcon.png" width="108" height="108" alt="Two fish swimming in opposite directions">
+</p>
+<h1 align="center">agy-switch</h1>
+<p align="center">Switch Antigravity CLI accounts and check remaining quota on macOS.</p>
 
-TUI + CLI to switch the Google account used by the Antigravity CLI (`agy`) on macOS.
+Use the [menu bar app](#menu-bar-app), the interactive terminal UI or a shell command. All three use the same CLI, saved accounts and quota history. The CLI stores saved logins in your macOS login Keychain.
+
+## Terminal
 
 ```sh
 brew install pi-dal/tap/agy-switch
@@ -24,16 +30,28 @@ Use `agy login` or `agy login --no-browser` to sign in. To change accounts manua
 
 ## Menu bar app
 
-[Agy Switch Bar](https://github.com/pi-dal/agy-switch/releases/tag/bar-v0.2.0) is a macOS 13+ menu bar frontend for Intel and Apple Silicon. Homebrew installs the `agy-switch` CLI as a dependency. Both the menu and terminal use the same executable.
+Agy Switch Bar runs on macOS 13 or later on Apple Silicon and Intel. Homebrew installs the CLI dependency automatically.
 
 ```sh
 brew install --cask pi-dal/tap/agy-switch-bar
 open -a "Agy Switch Bar"
 ```
 
-Click the two arrows in the menu bar. The checkmark identifies the account for new sessions. Choose another saved account to switch. Sign in with `agy login` in Terminal and choose **Save Current Account** to save a new login. The app has no Dock icon or main window. **Open at Login** is optional.
+[Agy Switch Bar v0.3.0](https://github.com/pi-dal/agy-switch/releases/tag/bar-v0.3.0) in light and dark mode with sample accounts. To upgrade, quit the running app and run `brew update && brew upgrade --cask pi-dal/tap/agy-switch-bar`.
 
-The menu calls `agy-switch status --json` when opened. Only the CLI reads or writes account data. Choose **Check Quota** to request a fresh reading via the CLI, or hover over an account for its cached quota. In **Manage Accounts**, select an account to edit its label or forget an inactive login. **Show Full Emails** reveals masked addresses for this launch.
+<p align="center">
+  <img src="docs/images/menubar-light.png" width="47%" alt="Light mode with the Work account stamped In use and quota bars for both accounts">
+  <img src="docs/images/menubar-dark.png" width="47%" alt="Dark mode showing the same accounts on an ink blue grid">
+</p>
+
+Click the two fish in the menu bar to open the panel. The **In use** stamp shows which account new `agy` sessions will use. Running sessions keep their current account.
+
+- **Switch accounts.** Click an account card or its **Switch** button. The panel stays open while the CLI confirms the change, then the stamp moves to the new account.
+- **Check quota.** Each card shows the last reading, its age and time until reset when available. The menu bar shows the active account’s lowest cached percentage. Click refresh or press **⌘R** to check that account.
+- **Save a login.** Run `agy login` in Terminal, then open the panel and choose **Save Current Account**.
+- **Manage accounts.** Click **…** or right-click the menu bar icon to edit labels, forget inactive logins, show full emails or enable **Open at Login**. Emails are masked again when you quit.
+
+The app has no Dock icon or main window. It reads `agy-switch status --json` at startup, on opening and after actions. Only the CLI accesses account data.
 
 The app needs `agy-switch` 0.4.0 or later. If Homebrew kept an older CLI, run `brew update && brew upgrade pi-dal/tap/agy-switch`. For a manual ZIP install, first run `brew install pi-dal/tap/agy-switch`. The menu starts no daemon and does not bundle a second copy of the CLI.
 
@@ -82,7 +100,7 @@ the request, exit and use `agy-switch run personal --conversation=ID` from your 
 - Fallback files `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/jetski-standalone-oauth-token` are rewritten only if they already exist. Running sessions can rewrite them with a stale identity (new agy sessions then start under the wrong account), so the TUI realigns them with the Keychain login when the accounts diverge.
 - Running `agy` sessions keep their account until restarted. **Restart them before adding or switching accounts**: they refresh their own identity back into the shared slot on every token expiry and can undo a switch minutes later — including overwriting a brand-new sign-in before it can be saved.
 
-Session restart was inspired by [missuo/agyx](https://github.com/missuo/agyx).
+[missuo/agyx](https://github.com/missuo/agyx) inspired session restart and the menu bar’s account cards.
 The original switching design follows [tyuan511/agy-switcher](https://github.com/tyuan511/agy-switcher) (`ClientCredentials.swift`, `CredentialStorage.swift`).
 
 ## Terms of use
@@ -101,7 +119,16 @@ own accounts, and not to get around usage limits; violations can lead to suspens
 
 Tests (`go test ./...`) use throwaway Keychain services and never touch the real entry.
 
-The menu bar app uses MyGo in a separate Go module. To run against local changes, build the CLI with `go build -o agy-switch .` in the repository root, then run `(cd menubar && PATH="$PWD/..:$PATH" go run .)`. On macOS with Go 1.27.3+ and the Command Line Tools, run `(cd menubar && go test ./...)` and `scripts/build-bar.sh 0.2.0` to build the universal app and ZIP in `dist/menubar/`. Menu bar releases use separate `bar-vX.Y.Z` tags and the `agy-switch-bar` cask. Keep the CLI release marked latest.
+The menu bar app uses MyGo in a separate Go module. Quit any running copy of Agy Switch Bar first. To run against local CLI changes on macOS with Go 1.27.3+ and the Command Line Tools, use
+
+```sh
+go build -o agy-switch .
+(cd menubar && PATH="$PWD/..:$PATH" go run .)
+```
+
+Run `(cd menubar && go test ./...)` to test the panel. If you edit the SVG icons in `menubar/assets/`, run `(cd menubar && go generate)` to regenerate the app and menu bar PNGs. The menu bar uses a separate monochrome template so macOS can tint it.
+
+Run `scripts/build-bar.sh 0.3.0` to build the universal app and ZIP in `dist/menubar/`. Menu bar releases use separate `bar-vX.Y.Z` tags and the `agy-switch-bar` cask. Keep the CLI release marked latest.
 
 ## Releasing the CLI
 
