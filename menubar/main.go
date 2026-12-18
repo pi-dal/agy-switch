@@ -10,12 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
-const name = "Agy Switch Bar"
+const (
+	name      = "Agy Switch Bar"
+	noticeTTL = 45 * time.Second
+)
 
 var version = "dev"
 
@@ -30,6 +34,8 @@ type bar struct {
 	state                snapshot
 	fullEmails           bool
 	command, target      string
+	notice               string
+	noticeAt             time.Time
 	actionErr, statusErr error
 }
 
@@ -102,18 +108,68 @@ func (b *bar) open() {
 
 func (b *bar) busy() bool { return b.command != "" }
 
+func sessionWords(n int) string {
+	if n == 1 {
+		return "1 agy session"
+	}
+	return fmt.Sprintf("%d agy sessions", n)
+}
+
+func switchNotice(res useResult, restart bool) string {
+	if !restart {
+		return "Switched login · running sessions kept their account."
+	}
+	switch {
+	case res.Restarted > 0 && res.Queued > 0:
+		return fmt.Sprintf("Restarted %s · %d syncing when idle.", sessionWords(res.Restarted), res.Queued)
+	case res.Restarted > 0:
+		return fmt.Sprintf("Restarted %s.", sessionWords(res.Restarted))
+	case res.Queued > 0:
+		return fmt.Sprintf("Syncing %s when idle.", sessionWords(res.Queued))
+	default:
+		return ""
+	}
+}
+
+func (b *bar) activeNotice(now time.Time) string {
+	if b.notice == "" {
+		return ""
+	}
+	if !b.noticeAt.IsZero() && now.Sub(b.noticeAt) >= noticeTTL {
+		return ""
+	}
+	return b.notice
+}
+
+func (b *bar) switchTo(target string, exact, restart bool) {
+	if b.busy() {
+		return
+	}
+	b.command, b.target = "use", target
+	b.actionErr = nil
+	b.notice, b.noticeAt = "", time.Time{}
+	b.update()
+	go func() {
+		res, err := switchAccount(target, exact, restart)
+		state, statusErr := readStatus()
+		mygo.RunOnMain(func() { b.finishSwitch(state, res, exact, restart, err, statusErr) })
+	}()
+}
+
 // One trip at a time, including the confirmation read. Closing the panel
 // never cancels a switch or lets an older status overwrite its result.
 func (b *bar) perform(command string, args ...string) {
+	if command == "use" && len(args) > 0 {
+		b.switchTo(args[0], true, true)
+		return
+	}
 	if b.busy() {
 		return
 	}
 	b.command = command
 	if command != "status" {
 		b.actionErr = nil
-	}
-	if command == "use" {
-		b.target = args[0]
+		b.notice, b.noticeAt = "", time.Time{}
 	}
 	b.update()
 	go func() {
@@ -126,6 +182,28 @@ func (b *bar) perform(command string, args ...string) {
 	}()
 }
 
+func (b *bar) finishSwitch(state snapshot, res useResult, exact, restart bool, err, statusErr error) {
+	expected := b.target
+	if !exact && res.Email != "" {
+		expected = res.Email
+	}
+	if err == nil && statusErr == nil && expected != "" && state.Active != expected {
+		err = errors.New("The active account changed. Try switching again.")
+	}
+	b.actionErr = err
+	if err == nil {
+		b.notice = switchNotice(res, restart)
+		if b.notice != "" {
+			b.noticeAt = time.Now()
+		} else {
+			b.noticeAt = time.Time{}
+		}
+	}
+	b.state, b.statusErr = state, statusErr
+	b.command, b.target = "", ""
+	b.update()
+}
+
 func (b *bar) finish(state snapshot, err, statusErr error) {
 	if b.command == "use" && err == nil && statusErr == nil && state.Active != b.target {
 		err = errors.New("The active account changed. Try switching again.")
@@ -136,6 +214,28 @@ func (b *bar) finish(state snapshot, err, statusErr error) {
 	b.state, b.statusErr = state, statusErr
 	b.command, b.target = "", ""
 	b.update()
+}
+
+func limitResetPassed(l limit, now time.Time) bool {
+	return !l.Reset.IsZero() && !l.Reset.After(now)
+}
+
+func activeTrayTitle(p *account, now time.Time) string {
+	if p == nil || p.Usage == nil || len(p.Usage.Limits) == 0 {
+		return ""
+	}
+	low, hasLive := 1.0, false
+	for _, l := range p.Usage.Limits {
+		if limitResetPassed(l, now) {
+			continue
+		}
+		hasLive = true
+		low = min(low, l.Remaining)
+	}
+	if !hasLive {
+		return ""
+	}
+	return fmt.Sprintf(" %.0f%%", low*100)
 }
 
 func (b *bar) update() {
@@ -152,11 +252,7 @@ func (b *bar) update() {
 	if p := b.active(); p != nil {
 		tip = b.email(p.Email)
 		if p.Usage != nil && len(p.Usage.Limits) > 0 {
-			low := 1.0
-			for _, l := range p.Usage.Limits {
-				low = min(low, l.Remaining)
-			}
-			title = fmt.Sprintf(" %.0f%%", low*100)
+			title = activeTrayTitle(p, time.Now())
 			tip += " · Cached quota at " + p.Usage.CheckedAt.Local().Format("Jan 2, 15:04")
 		}
 	}

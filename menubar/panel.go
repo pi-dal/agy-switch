@@ -103,9 +103,15 @@ func (b *bar) view(c *ui.Context) {
 				b.card(c, p, email)
 			}
 		})
+		footer := "Switching restarts Herdr agy sessions when idle."
+		footerColor := t.TextMuted
+		if note := b.activeNotice(time.Now()); note != "" {
+			footer = note
+			footerColor = t.Accent
+		}
 		ui.Row(c).Height(16).Shrink(0).Gap(6).AlignItems(ui.Center).PaddingX(3).Children(func() {
 			ui.Icon(c, fishIcon).Size(16, 16).TextColor(t.Accent)
-			ui.Text(c, "Switching affects new agy sessions only.").FontSize(11).TextColor(t.TextMuted)
+			ui.Text(c, footer).SingleLine().Grow(1).MinWidth(0).FontSize(11).TextColor(footerColor).Tooltip(footer)
 		})
 	})
 }
@@ -120,6 +126,10 @@ func (b *bar) header(c *ui.Context) {
 	switch {
 	case b.command == "usage":
 		sub = "Checking current quota…"
+	case b.command == "use" && b.target == "auto":
+		sub = "Checking quota & switching…"
+	case b.command == "use":
+		sub = "Switching account…"
 	case b.statusErr != nil:
 		sub = "Accounts unavailable"
 	case b.state.Accounts == nil:
@@ -139,7 +149,8 @@ func (b *bar) header(c *ui.Context) {
 		if b.active() != nil {
 			tip = "Check current quota"
 		}
-		iconButton(c, refreshIcon, tip, b.busy(), b.command == "usage", b.refresh)
+		loading := b.command == "usage" || (b.command == "use" && b.target == "auto")
+		iconButton(c, refreshIcon, tip, b.busy(), loading, b.refresh)
 		iconButton(c, moreIcon, "More", false, false, func() { b.menu().Popup(b.panel) })
 	})
 }
@@ -177,7 +188,7 @@ func (b *bar) card(c *ui.Context, p account, email string) {
 	} else if pending {
 		edge = t.Accent
 	} else if !b.busy() {
-		card.Cursor(ui.CursorPointer).OnClick(func() { b.perform("use", p.Email) })
+		card.Cursor(ui.CursorPointer).OnClick(func() { b.switchTo(p.Email, true, true) })
 		if card.Hovered() {
 			bg, edge = t.SurfaceHover, t.Accent
 		}
@@ -203,7 +214,7 @@ func (b *bar) card(c *ui.Context, p account, email string) {
 			case pending:
 				ui.Text(c, "Switching…").FontSize(11).FontWeight(550).TextColor(t.Accent)
 			default:
-				btn := ui.ButtonBase(c).Label("Switch to " + label).Height(24).PaddingX(10).Radius(5).Disabled(b.busy()).OnClick(func() { b.perform("use", p.Email) })
+				btn := ui.ButtonBase(c).Label("Switch to " + label).Height(24).PaddingX(10).Radius(5).Disabled(b.busy()).OnClick(func() { b.switchTo(p.Email, true, true) })
 				btn.Border(1, t.Accent).TextColor(t.Accent)
 				if btn.Hovered() && !b.busy() {
 					btn.Background(t.Accent).TextColor(t.AccentText)
@@ -248,6 +259,7 @@ func readingAge(at time.Time) string {
 
 func quotaRow(c *ui.Context, l limit, first bool) {
 	t := c.Theme()
+	now := time.Now()
 	group := strings.TrimSuffix(strings.TrimSuffix(l.Group, " Models"), " models")
 	group = strings.ReplaceAll(group, "Claude and GPT", "Claude/GPT")
 	if !first {
@@ -260,10 +272,14 @@ func quotaRow(c *ui.Context, l limit, first bool) {
 	case "5h", "5 hours", "five_hour":
 		window = "5h"
 	}
+	resetPassed := limitResetPassed(l, now)
 	color := t.Success
-	if l.Remaining < .2 {
+	switch {
+	case resetPassed:
+		color = t.TextMuted
+	case l.Remaining < .2:
 		color = t.Danger
-	} else if l.Remaining < .5 {
+	case l.Remaining < .5:
 		color = t.Warning
 	}
 	ui.Row(c).Height(rowHeight).AlignItems(ui.Center).Gap(5).FontSize(11).FontFeatures("tnum").Children(func() {
@@ -272,10 +288,17 @@ func quotaRow(c *ui.Context, l limit, first bool) {
 		ui.Box(c).Grow(1).Height(7).Radius(2).Background(t.Border).Children(func() {
 			ui.Box(c).Height(7).WidthPercent(float32(l.Remaining * 100)).Background(color).Radius(2)
 		})
-		ui.Textf(c, "%.0f%%", l.Remaining*100).Width(35).FontWeight(600).TextAlign(ui.End)
+		pct := ui.Textf(c, "%.0f%%", l.Remaining*100).Width(35).FontWeight(600).TextAlign(ui.End)
+		if resetPassed {
+			pct.TextColor(t.TextMuted)
+		}
 		reset := ui.Text(c, resetLabel(l.Reset)).Width(51).TextAlign(ui.End).TextColor(t.TextMuted).SingleLine()
 		if !l.Reset.IsZero() {
-			reset.Tooltip("Resets " + l.Reset.Local().Format("Jan 2, 15:04"))
+			if resetPassed {
+				reset.Tooltip("Window reset " + l.Reset.Local().Format("Jan 2, 15:04") + " · check quota to refresh")
+			} else {
+				reset.Tooltip("Resets " + l.Reset.Local().Format("Jan 2, 15:04"))
+			}
 		}
 	})
 }
@@ -286,7 +309,7 @@ func resetLabel(reset time.Time) string {
 	}
 	d := time.Until(reset)
 	if d <= 0 {
-		return "Expired"
+		return "Reset"
 	}
 	if d >= 24*time.Hour {
 		return fmt.Sprintf("%dd %dh", int(d.Hours())/24, int(d.Hours())%24)

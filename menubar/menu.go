@@ -36,6 +36,11 @@ func (b *bar) errorText(err error) string {
 
 func (b *bar) menu() *mygo.Menu {
 	var items []*mygo.MenuItem
+	if len(b.state.Accounts) > 1 {
+		best := action("Switch to Best Quota", func() { b.switchTo("auto", false, true) })
+		best.Disabled = b.busy()
+		items = append(items, best)
+	}
 	if len(b.state.Accounts) > 0 {
 		items = append(items, b.manage(b.state), mygo.Separator())
 	}

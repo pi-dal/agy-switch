@@ -15,13 +15,16 @@ agy login                        # sign in with the official agy CLI
 agy-switch save                  # archive the current agy login
 agy-switch list [--json]         # * marks the active account
 agy-switch label 1 work          # use a short name, omit it to clear
-agy-switch use work
+agy-switch use [--no-restart] work  # or next / other / auto
 agy-switch rm ACCOUNT            # forget a saved login
 ```
 
-Accounts can be selected by email, label, unique prefix, one-based list number or `next`.
+Accounts can be selected by email, label, unique prefix, one-based list number, `next` (or `other`), or `auto`.
+`auto` switches to the saved account with the highest remaining quota verified via `agy usage --json`, skipping exhausted accounts.
 The list is sorted by email. Use an email or label in scripts since numbers can change.
-Ambiguous matches fail. New labels must be unique, ignoring case. Numbers and `next` are reserved.
+Ambiguous matches fail. New labels must be unique, ignoring case. Numbers, `next`, `other` and `auto` are reserved.
+
+Switching accounts in Agy Switch Bar, the TUI, or `agy-switch use [--no-restart] ACCOUNT` automatically restarts running Herdr `agy` sessions (and supervised `agy-switch start`/`run` sessions) onto the new account on their existing conversations (`--conversation=ID`), preserving launch flags (`--dangerously-skip-permissions`, `--model`, `--effort`, `--add-dir`, etc.). Focused idle Herdr `agy` panes restart immediately, background idle panes roll smoothly in the background, and `working` Herdr panes finish their active turn before restarting (`herdr agent wait`). Pass `--no-restart` to switch only future sessions.
 
 TUI keys include `enter` switch, `1-9` switch by visible number, `e` label, `d` forget,
 `s` save, `/` filter, `r` refresh, `u` check quota, `?` all keys and `q` quit.
@@ -37,23 +40,23 @@ brew install --cask pi-dal/tap/agy-switch-bar
 open -a "Agy Switch Bar"
 ```
 
-[Agy Switch Bar v0.3.0](https://github.com/pi-dal/agy-switch/releases/tag/bar-v0.3.0) in light and dark mode with sample accounts. To upgrade, quit the running app and run `brew update && brew upgrade --cask pi-dal/tap/agy-switch-bar`.
+[Agy Switch Bar v0.4.0](https://github.com/pi-dal/agy-switch/releases/tag/bar-v0.4.0) in light and dark mode with sample accounts. To upgrade, quit the running app and run `brew update && brew upgrade --cask pi-dal/tap/agy-switch-bar`.
 
 <p align="center">
   <img src="docs/images/menubar-light.png" width="47%" alt="Light mode with the Work account stamped In use and quota bars for both accounts">
   <img src="docs/images/menubar-dark.png" width="47%" alt="Dark mode showing the same accounts on an ink blue grid">
 </p>
 
-Click the two fish in the menu bar to open the panel. The **In use** stamp shows which account new `agy` sessions will use. Running sessions keep their current account.
+Click the two fish in the menu bar to open the panel. The **In use** stamp shows the active account.
 
-- **Switch accounts.** Click an account card or its **Switch** button. The panel stays open while the CLI confirms the change, then the stamp moves to the new account.
-- **Check quota.** Each card shows the last reading, its age and time until reset when available. The menu bar shows the active account’s lowest cached percentage. Click refresh or press **⌘R** to check that account.
+- **Switch accounts.** Click an account card or its **Switch** button (or choose **Switch to Best Quota** from **…** / right-click to live-verify remaining quota and pick automatically). The panel stays open while the CLI confirms the change, then the stamp moves to the new account, the footer reports how many sessions were restarted or queued, and running Herdr `agy` sessions (plus supervised `agy-switch start`/`run` sessions) automatically restart onto the new account on their existing conversations (`--conversation=ID`) with their launch flags preserved — immediately for focused idle panes, smoothly in the background for other idle panes, and after the active turn finishes (`herdr agent wait`) for `working` panes.
+- **Check quota.** Each card shows the last reading, its age and time until reset when available (windows whose reset time has already passed are dimmed and marked **Reset**). The menu bar shows the active account’s lowest live cached percentage. Click refresh or press **⌘R** to check that account.
 - **Save a login.** Run `agy login` in Terminal, then open the panel and choose **Save Current Account**.
-- **Manage accounts.** Click **…** or right-click the menu bar icon to edit labels, forget inactive logins, show full emails or enable **Open at Login**. Emails are masked again when you quit.
+- **Manage accounts.** Click **…** or right-click the menu bar icon to **Switch to Best Quota**, switch an account without restarting running sessions (**Manage Accounts** ▸ **Switch Without Restarting Sessions**), edit labels, forget inactive logins, show full emails or enable **Open at Login**. Emails are masked again when you quit.
 
 The app has no Dock icon or main window. It reads `agy-switch status --json` at startup, on opening and after actions. Only the CLI accesses account data.
 
-The app needs `agy-switch` 0.4.0 or later. If Homebrew kept an older CLI, run `brew update && brew upgrade pi-dal/tap/agy-switch`. For a manual ZIP install, first run `brew install pi-dal/tap/agy-switch`. The menu starts no daemon and does not bundle a second copy of the CLI.
+The app needs `agy-switch` 0.5.0 or later for auto-switching and session-restart sync (0.4.0 or later for basic account snapshots). If Homebrew kept an older CLI, run `brew update && brew upgrade pi-dal/tap/agy-switch`. For a manual ZIP install, first run `brew install pi-dal/tap/agy-switch`. The menu starts no daemon and does not bundle a second copy of the CLI.
 
 The app is ad-hoc signed and has not been notarized by Apple. macOS may block its first launch. Only install releases you trust.
 
@@ -61,7 +64,7 @@ The app is ad-hoc signed and has not been notarized by Apple. macOS may block it
 
 Use `agy-switch status --json` for a read-only snapshot. The response contains `api_version` (currently 1), `active` (the signed-in email, or an empty string when signed out), and `accounts` (the same array as `list --json`, including cached usage). The current login may be absent from the saved accounts. Credentials are excluded.
 
-`save`, `use`, `label` and `rm` accept `--json` and return the affected `email`. To target the exact address from a snapshot, run e.g. `agy-switch use --json --exact -- EMAIL`. Put literal arguments after `--`. JSON commands write a single result to stdout on success. Failures exit nonzero with `{"error":{"code":"…","message":"…"}}` on stderr.
+`save`, `use`, `label` and `rm` accept `--json`. Account mutations return the affected `email` (`use --json` also returns `restarted` and `queued` session counts). To target the exact address from a snapshot, run e.g. `agy-switch use --json --exact -- EMAIL`. Put literal arguments after `--`. JSON commands write a single result to stdout on success. Failures exit nonzero with `{"error":{"code":"…","message":"…"}}` on stderr.
 
 ## Check remaining quota
 
@@ -71,25 +74,31 @@ agy-switch usage --cached        # offline, last reading for each saved account
 agy-switch usage --cached --json
 ```
 
-Only an explicit check runs the official quota command. Select the active account and press
-`u` in the TUI to refresh it. Other accounts show their last reading with its age. Quota checks
-never rotate accounts. A change of identity detected during the query discards the reading.
+Select the active account and press `u` in the TUI (or run `agy-switch usage`) to refresh its
+reading. Other accounts show their last reading with its age. Direct quota checks never rotate
+accounts. A change of identity detected during the query discards the reading.
 Only the group, window, remaining fraction, reset time and check time are cached.
 
 ## Resume a conversation after switching
 
+In **Herdr**, run `agy` normally. Switching accounts in Agy Switch Bar, the TUI, or `agy-switch use [--no-restart] ACCOUNT` automatically restarts running Herdr `agy` panes onto the new account on their existing conversations (`--conversation=ID`), preserving launch flags (`--dangerously-skip-permissions`, `--model`, `--effort`, `--add-dir`, etc.): focused idle panes restart immediately, background idle panes roll smoothly in the background, and `working` panes finish their active turn (`herdr agent wait`) before restarting.
+
+For plain terminals outside Herdr:
+
 ```sh
-agy-switch start                 # launch agy with the current login
-agy-switch run work              # switch first, then launch agy
-agy-switch restart personal      # run from inside the launched agy conversation
+agy-switch start [AGY ARGS]             # launch agy with automatic quota failover
+agy-switch run work [AGY ARGS]          # switch first, then launch agy (or: agy-switch work [AGY ARGS])
+agy-switch restart [ACCOUNT]            # queue a switch from inside start/run (defaults to auto)
+agy-switch resume [ACCOUNT] [AGY ARGS]  # after exiting bare agy, switch and reopen last conversation
 ```
 
-`start` and `run` forward extra arguments to the first launch. A restart queues one request
-in a private temporary directory and requires `ANTIGRAVITY_CONVERSATION_ID`. Exit agy normally
-to switch and resume via `agy --conversation=ID`. The wrapper waits for a successful exit,
-leaves other processes alone and never replays the original prompt or permission flags.
-The destination account must be able to open the conversation. If the agy sandbox prevents
-the request, exit and use `agy-switch run personal --conversation=ID` from your terminal.
+`start` and `run` (or shorthand `agy-switch ACCOUNT [AGY ARGS]`) supervise `agy` in a plain terminal. Non-session launch flags (`--dangerously-skip-permissions`, `--model`, `--effort`, `--add-dir`, etc.) are preserved across restarts, while initial prompts and session-targeting flags are stripped so they are not replayed.
+
+- **Automatic switch sync & quota failover.** Supervised `start`/`run` sessions automatically restart onto the new account when you switch in Agy Switch Bar, the TUI, or `agy-switch use`. When `agy` exits normally with a quota bucket at `<= 1%`, the wrapper also switches via `auto` to the saved account with the highest remaining quota verified via `agy usage --json` and resumes the same conversation (`agy --conversation=ID`).
+- **Queued in-session restart.** Run `agy-switch restart [ACCOUNT]` (omitting `ACCOUNT` or passing `auto` picks a quota-verified account) inside a supervised conversation (`ANTIGRAVITY_CONVERSATION_ID`), then exit `agy` normally to switch and resume.
+- **Bare `agy` sessions.** After exiting an unwrapped `agy` session outside Herdr, run `agy-switch resume [ACCOUNT] [AGY ARGS]`. It looks up the current directory's last conversation (`last_conversations.json`), picks a healthy account (default `auto`), and launches `agy --conversation=ID`.
+
+The destination account must be able to open the conversation.
 
 ## How it works
 - agy's login lives in the login Keychain: service `gemini`, account `antigravity`,
@@ -98,7 +107,8 @@ the request, exit and use `agy-switch run personal --conversation=ID` from your 
 - Keychain access goes through `/usr/bin/security` like go-keyring does. Writes pass the secret through stdin to keep it out of process arguments.
 - Before every switch the active credential is snapshotted to its own profile, so tokens refreshed by running sessions are not lost.
 - Fallback files `~/.gemini/antigravity-cli/antigravity-oauth-token` and `~/.gemini/jetski-standalone-oauth-token` are rewritten only if they already exist. Running sessions can rewrite them with a stale identity (new agy sessions then start under the wrong account), so the TUI realigns them with the Keychain login when the accounts diverge.
-- Running `agy` sessions keep their account until restarted. **Restart them before adding or switching accounts**: they refresh their own identity back into the shared slot on every token expiry and can undo a switch minutes later — including overwriting a brand-new sign-in before it can be saved.
+- Switching accounts in Agy Switch Bar, the TUI, or `agy-switch use` (without `--no-restart`) reconciles running Herdr `agy` panes and supervised `agy-switch start`/`run` sessions onto the new account (`--conversation=ID` with launch flags preserved): focused idle Herdr panes stop gracefully (`SIGTERM` plus a `presence/<ID>.lock` release check) and relaunch immediately, background idle panes roll in a detached background sync, and `working` Herdr panes wait for their turn to finish (`herdr agent wait`) before restarting.
+- Unwrapped `agy` sessions running in plain terminals outside Herdr keep their account until restarted. Restart them (or run under `agy-switch start`/`run`) when switching or adding accounts: running sessions refresh their own identity back into the shared Keychain slot on token expiry and can overwrite a switch or a brand-new sign-in.
 
 [missuo/agyx](https://github.com/missuo/agyx) inspired session restart and the menu bar’s account cards.
 The original switching design follows [tyuan511/agy-switcher](https://github.com/tyuan511/agy-switcher) (`ClientCredentials.swift`, `CredentialStorage.swift`).
@@ -128,7 +138,7 @@ go build -o agy-switch .
 
 Run `(cd menubar && go test ./...)` to test the panel. If you edit the SVG icons in `menubar/assets/`, run `(cd menubar && go generate)` to regenerate the app and menu bar PNGs. The menu bar uses a separate monochrome template so macOS can tint it.
 
-Run `scripts/build-bar.sh 0.3.0` to build the universal app and ZIP in `dist/menubar/`. Menu bar releases use separate `bar-vX.Y.Z` tags and the `agy-switch-bar` cask. Keep the CLI release marked latest.
+Run `scripts/build-bar.sh 0.4.0` to build the universal app and ZIP in `dist/menubar/`. Menu bar releases use separate `bar-vX.Y.Z` tags and the `agy-switch-bar` cask. Keep the CLI release marked latest.
 
 ## Releasing the CLI
 

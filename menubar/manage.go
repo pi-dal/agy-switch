@@ -13,13 +13,19 @@ import (
 func (b *bar) manage(s snapshot) *mygo.MenuItem {
 	manage := &mygo.MenuItem{Label: "Manage Accounts", Disabled: b.busy()}
 	for i, p := range s.Accounts {
-		title := fmt.Sprintf("%d. %s", i+1, b.email(p.Email))
-		if p.Label != "" {
-			title += " · " + p.Label
+		email := p.Email
+		currentLabel := p.Label
+		title := fmt.Sprintf("%d. %s", i+1, b.email(email))
+		if currentLabel != "" {
+			title += " · " + currentLabel
 		}
+		switchOnly := action("Switch Without Restarting Sessions", func() {
+			b.switchTo(email, true, false)
+		})
+		switchOnly.Disabled = email == s.Active || b.busy()
 		edit := action("Edit Label…", func() {
-			if label, ok := promptLabel(title, p.Label); ok && label != p.Label {
-				b.perform("label", p.Email, label)
+			if label, ok := promptLabel(title, currentLabel); ok && label != currentLabel {
+				b.perform("label", email, label)
 			}
 		})
 		forget := action("Forget Account…", func() {
@@ -29,11 +35,14 @@ func (b *bar) manage(s snapshot) *mygo.MenuItem {
 				Buttons: []string{"Cancel", "Forget"}, DestructiveButtons: []int{1},
 			})
 			if err == nil && result.Button == 1 {
-				b.perform("rm", p.Email)
+				b.perform("rm", email)
 			}
 		})
-		forget.Disabled = p.Email == s.Active
-		manage.Submenu = append(manage.Submenu, &mygo.MenuItem{Label: title, Submenu: []*mygo.MenuItem{edit, forget}})
+		forget.Disabled = email == s.Active
+		manage.Submenu = append(manage.Submenu, &mygo.MenuItem{
+			Label:   title,
+			Submenu: []*mygo.MenuItem{switchOnly, mygo.Separator(), edit, forget},
+		})
 	}
 	return manage
 }
