@@ -3,7 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"os"
+	"io"
 
 	"github.com/pi-dal/agy-switch/internal/agy"
 )
@@ -22,7 +22,7 @@ type accountStatus struct {
 	Accounts []accountRow `json:"accounts"`
 }
 
-func listAccounts(s *agy.Store, status, asJSON bool) error {
+func listAccounts(w io.Writer, s *agy.Store, status, asJSON bool) error {
 	active, err := s.Active()
 	if err != nil {
 		return err
@@ -37,9 +37,9 @@ func listAccounts(s *agy.Store, status, asJSON bool) error {
 	}
 	if status && !asJSON {
 		if active == nil {
-			fmt.Println("signed out")
+			fmt.Fprintln(w, "signed out")
 		} else {
-			fmt.Println("signed in as", result.Active)
+			fmt.Fprintln(w, "signed in as", result.Active)
 		}
 	}
 	for i, p := range ps {
@@ -56,18 +56,18 @@ func listAccounts(s *agy.Store, status, asJSON bool) error {
 		if used == "" {
 			used = "-"
 		}
-		fmt.Printf("%s %d  %s\t%s\tlast used %s\n", mark, row.Number, p.Email, p.Label, used)
+		fmt.Fprintf(w, "%s %d  %s\t%s\tlast used %s\n", mark, row.Number, p.Email, p.Label, used)
 	}
 	if !asJSON {
 		return nil
 	}
 	if status {
-		return json.NewEncoder(os.Stdout).Encode(result)
+		return json.NewEncoder(w).Encode(result)
 	}
-	return json.NewEncoder(os.Stdout).Encode(result.Accounts)
+	return json.NewEncoder(w).Encode(result.Accounts)
 }
 
-func usageReport(s *agy.Store, cached, asJSON bool) error {
+func usageReport(w io.Writer, s *agy.Store, cached, asJSON bool) error {
 	type report struct {
 		Email string     `json:"email"`
 		Usage *agy.Usage `json:"usage"`
@@ -89,20 +89,20 @@ func usageReport(s *agy.Store, cached, asJSON bool) error {
 		rows = append(rows, report{email, u})
 	}
 	if asJSON {
-		return json.NewEncoder(os.Stdout).Encode(rows)
+		return json.NewEncoder(w).Encode(rows)
 	}
 	for _, r := range rows {
 		if r.Usage == nil {
-			fmt.Println(r.Email, " · no quota cached")
+			fmt.Fprintln(w, r.Email, " · no quota cached")
 			continue
 		}
-		fmt.Println(r.Email, " · checked", r.Usage.CheckedAt.Local().Format(agy.TimeLayout))
+		fmt.Fprintln(w, r.Email, " · checked", r.Usage.CheckedAt.Local().Format(agy.TimeLayout))
 		for _, l := range r.Usage.Limits {
 			reset := ""
 			if !l.Reset.IsZero() {
 				reset = " · reset " + l.Reset.Local().Format(agy.TimeLayout)
 			}
-			fmt.Printf("  %-24s %-7s %3.0f%% remaining%s\n", l.Group, l.Window, l.Remaining*100, reset)
+			fmt.Fprintf(w, "  %-24s %-7s %3.0f%% remaining%s\n", l.Group, l.Window, l.Remaining*100, reset)
 		}
 	}
 	return nil

@@ -13,6 +13,7 @@
 package agy
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,7 @@ type Config struct {
 	ActiveAccount string
 	StoreService  string
 	IndexPath     string
+	GeminiDir     string
 	// FileTargets are plain-JSON fallback credential files. They are only
 	// rewritten when they already exist.
 	FileTargets []string
@@ -47,12 +49,13 @@ func DefaultConfig() Config {
 		}
 		return def
 	}
-	gemini := filepath.Join(home, ".gemini")
+	gemini := env("AGY_SWITCH_GEMINI_DIR", filepath.Join(home, ".gemini"))
 	return Config{
 		ActiveService: env("AGY_SWITCH_ACTIVE_SERVICE", "gemini"),
 		ActiveAccount: env("AGY_SWITCH_ACTIVE_ACCOUNT", "antigravity"),
 		StoreService:  env("AGY_SWITCH_STORE_SERVICE", "agy-switch"),
 		IndexPath:     env("AGY_SWITCH_INDEX", filepath.Join(home, ".config", "agy-switch", "profiles.json")),
+		GeminiDir:     gemini,
 		FileTargets: []string{
 			filepath.Join(gemini, "antigravity-cli", "antigravity-oauth-token"),
 			filepath.Join(gemini, "jetski-standalone-oauth-token"),
@@ -118,8 +121,11 @@ type index struct {
 
 // Store performs account operations.
 type Store struct {
-	KC  Keychain
-	Cfg Config
+	KC           Keychain
+	Cfg          Config
+	UsageCmd     func(ctx context.Context) ([]byte, error)
+	LsofCmd      func(pid int) ([]byte, error)
+	LsofBatchCmd func(pids []int) ([]byte, error)
 }
 
 func New() *Store { return &Store{KC: SecurityCLI{}, Cfg: DefaultConfig()} }
@@ -330,6 +336,24 @@ func (s *Store) HealFileTargets(active *Credential) ([]string, error) {
 		healed = append(healed, f)
 	}
 	return healed, nil
+}
+
+// ActiveMatches reports whether email is the active keychain login and matches
+// every existing readable fallback credential file.
+func (s *Store) ActiveMatches(email string) (bool, error) {
+	active, err := s.Active()
+	if err != nil {
+		return false, err
+	}
+	if active == nil || !strings.EqualFold(active.Email, email) {
+		return false, nil
+	}
+	for _, fEmail := range s.FileTargetEmails() {
+		if !strings.EqualFold(fEmail, email) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // SetLabel sets a short display name for a saved account (empty clears it).

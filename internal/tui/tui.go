@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/pi-dal/agy-switch/internal/agy"
+	"github.com/pi-dal/agy-switch/internal/sessions"
 )
 
 // ---------------------------------------------------------------- styles
@@ -74,11 +76,12 @@ type (
 )
 
 type model struct {
-	store *agy.Store
-	keys  keyMap
-	help  help.Model
-	spin  spinner.Model
-	input textinput.Model
+	store       *agy.Store
+	afterSwitch func(ctx context.Context, email string) (sessions.Summary, error)
+	keys        keyMap
+	help        help.Model
+	spin        spinner.Model
+	input       textinput.Model
 
 	width, height int
 	loaded        bool
@@ -116,7 +119,15 @@ func newModel(s *agy.Store) *model {
 	h.Styles.FullKey = sMuted.Bold(true)
 	h.Styles.ShortDesc, h.Styles.FullDesc = sMuted, sMuted
 	h.Styles.ShortSeparator, h.Styles.FullSeparator = sRule, sRule
-	return &model{store: s, keys: newKeys(), help: h, spin: sp, input: in, loading: true}
+	return &model{
+		store:       s,
+		afterSwitch: sessions.New(s).AfterSwitch,
+		keys:        newKeys(),
+		help:        h,
+		spin:        sp,
+		input:       in,
+		loading:     true,
+	}
 }
 
 func (m *model) Init() tea.Cmd { return tea.Batch(m.loadCmd(), tick()) }
@@ -429,12 +440,26 @@ func (m *model) switchTo(email string) tea.Cmd {
 	if m.isActive(email) {
 		return m.setStatus(email+" is already the active account", false)
 	}
+	store, afterSwitch := m.store, m.afterSwitch
 	return m.run("Switching to "+email, func() (string, error) {
-		c, err := m.store.Use(email)
+		c, err := store.Use(email)
 		if err != nil {
 			return "", err
 		}
-		return "Switched to " + c.Email, nil
+		var sum sessions.Summary
+		if afterSwitch != nil {
+			sum, _ = afterSwitch(context.Background(), c.Email)
+		}
+		switch {
+		case sum.Restarted > 0 && sum.Queued > 0:
+			return fmt.Sprintf("Switched to %s · restarted %d, %d syncing", c.Email, sum.Restarted, sum.Queued), nil
+		case sum.Restarted > 0:
+			return fmt.Sprintf("Switched to %s · restarted %d session(s)", c.Email, sum.Restarted), nil
+		case sum.Queued > 0:
+			return fmt.Sprintf("Switched to %s · syncing %d session(s)", c.Email, sum.Queued), nil
+		default:
+			return "Switched to " + c.Email, nil
+		}
 	})
 }
 
@@ -485,7 +510,7 @@ func (m *model) headerView(w int) string {
 	lines := []string{ansi.Truncate(line1, w, "…"), ansi.Truncate(line2, w, "…")}
 	if m.running > 0 {
 		lines = append(lines, ansi.Truncate(sWarn.Render(fmt.Sprintf(
-			"%d agy %s running · restart them to pick up a switch",
+			"%d agy %s running · switching restarts Herdr sessions when idle",
 			m.running, plural(m.running, "session", "sessions"))), w, "…"))
 	}
 	return strings.Join(lines, "\n")
@@ -573,9 +598,10 @@ func (m *model) row(p agy.Profile, i, w int) string {
 	if selected {
 		emailSt = emailSt.Bold(true)
 	}
-	text := emailSt.Render(ansi.Truncate(p.Email, avail, "…"))
-	if p.Label != "" && ansi.StringWidth(p.Email)+2 < avail {
-		text += st(sPlain).Render("  ") + st(sMuted).Render(ansi.Truncate(p.Label, avail-ansi.StringWidth(p.Email)-2, "…"))
+	email := ansi.Truncate(p.Email, max(0, avail), "…")
+	text := emailSt.Render(email)
+	if p.Label != "" && ansi.StringWidth(email)+2 < avail {
+		text += st(sPlain).Render("  ") + st(sMuted).Render(ansi.Truncate(p.Label, avail-ansi.StringWidth(email)-2, "…"))
 	}
 	left := ptr + dot + num + text
 	pad := max(1, w-lipgloss.Width(left)-ansi.StringWidth(right))
@@ -587,7 +613,7 @@ func (m *model) detailLines(w int) []string {
 	if !ok {
 		return nil
 	}
-	kv := func(k, v string) string { return sKey.Render(k) + ansi.Truncate(v, w-11, "…") }
+	kv := func(k, v string) string { return sKey.Render(k) + ansi.Truncate(v, max(0, w-11), "…") }
 	label := sMuted.Render("No label · press e to add one")
 	if p.Label != "" {
 		label = p.Label

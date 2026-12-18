@@ -3,11 +3,16 @@
 package agy
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Round-trips against the real login Keychain using throwaway service names.
@@ -201,5 +206,151 @@ func TestLabelAndLastUsedSurviveResave(t *testing.T) {
 	}
 	if ps[1].LastUsed != "" {
 		t.Fatalf("bob = %+v; never switched to, last-used must be empty", ps[1])
+	}
+}
+
+type memKeychain struct {
+	items  map[string]string
+	getErr error
+}
+
+func (m *memKeychain) key(svc, acct string) string { return svc + "\x00" + acct }
+
+func (m *memKeychain) Get(svc, acct string) (string, bool, error) {
+	if m.getErr != nil {
+		return "", false, m.getErr
+	}
+	v, ok := m.items[m.key(svc, acct)]
+	return v, ok, nil
+}
+
+func (m *memKeychain) Set(svc, acct, val string) error {
+	if m.items == nil {
+		m.items = map[string]string{}
+	}
+	m.items[m.key(svc, acct)] = val
+	return nil
+}
+
+func (m *memKeychain) Delete(svc, acct string) error {
+	delete(m.items, m.key(svc, acct))
+	return nil
+}
+
+func newMemStore(t *testing.T) (*Store, *memKeychain) {
+	t.Helper()
+	dir := t.TempDir()
+	kc := &memKeychain{items: map[string]string{}}
+	s := &Store{
+		KC: kc,
+		Cfg: Config{
+			ActiveService: "gemini",
+			ActiveAccount: "antigravity",
+			StoreService:  "agy-switch",
+			IndexPath:     filepath.Join(dir, "profiles.json"),
+			GeminiDir:     filepath.Join(dir, "gemini"),
+			FileTargets:   []string{filepath.Join(dir, "cli-token"), filepath.Join(dir, "absent-token")},
+		},
+	}
+	return s, kc
+}
+
+func TestDefaultConfigGeminiDir(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "custom-gemini")
+	t.Setenv("AGY_SWITCH_GEMINI_DIR", custom)
+	cfg := DefaultConfig()
+	if cfg.GeminiDir != custom {
+		t.Fatalf("GeminiDir = %q, want %q", cfg.GeminiDir, custom)
+	}
+}
+
+func TestProfileMetadataSurvivesMutationsAndHasNoReserve(t *testing.T) {
+	if _, ok := reflect.TypeOf(Profile{}).FieldByName("Reserve"); ok {
+		t.Fatal("Profile must not have a Reserve field")
+	}
+	if _, ok := reflect.TypeOf(&Store{}).MethodByName("SetReserve"); ok {
+		t.Fatal("Store must not have a SetReserve method")
+	}
+
+	s, kc := newMemStore(t)
+	must(t, kc.Set("gemini", "antigravity", blob(alice, "a1")))
+	_, err := s.SaveActive()
+	must(t, err)
+	must(t, kc.Set("gemini", "antigravity", blob(bob, "b1")))
+	_, err = s.SaveActive()
+	must(t, err)
+
+	// Legacy "reserve": true in on-disk JSON is ignored and dropped on next write.
+	rawLegacy := `{"profiles":{"` + alice + `":{"label":"team","reserve":true,"auth_method":"consumer","saved_at":"2026-12-18 10:00"},"bob@example.com":{"auth_method":"consumer","saved_at":"2026-12-18 10:00"}}}`
+	must(t, os.WriteFile(s.Cfg.IndexPath, []byte(rawLegacy), 0o600))
+
+	s.UsageCmd = func(_ context.Context) ([]byte, error) {
+		return usageJSON(0.8, time.Now().Add(time.Hour)), nil
+	}
+	_, err = s.Use(alice)
+	must(t, err)
+	_, _, err = s.RefreshUsage()
+	must(t, err)
+	_, err = s.SaveActive()
+	must(t, err)
+
+	ps, err := s.Profiles()
+	must(t, err)
+	if ps[0].Label != "team" || ps[0].LastUsed == "" || ps[0].Usage == nil {
+		t.Fatalf("alice = %+v; want Label=team, LastUsed, and Usage preserved", ps[0])
+	}
+	onDisk, err := os.ReadFile(s.Cfg.IndexPath)
+	must(t, err)
+	if strings.Contains(string(onDisk), "reserve") {
+		t.Fatalf("index JSON still contains reserve field:\n%s", onDisk)
+	}
+}
+
+func TestActiveMatches(t *testing.T) {
+	s, kc := newMemStore(t)
+
+	// Signed out -> false, nil.
+	ok, err := s.ActiveMatches(alice)
+	must(t, err)
+	if ok {
+		t.Fatal("signed-out store must not match")
+	}
+
+	// Keychain matches (case-insensitive) and no fallback files exist -> true.
+	must(t, kc.Set("gemini", "antigravity", blob(alice, "a1")))
+	ok, err = s.ActiveMatches("ALICE@EXAMPLE.COM")
+	must(t, err)
+	if !ok {
+		t.Fatal("expected case-insensitive match when no fallback files exist")
+	}
+
+	// Different requested email -> false.
+	ok, err = s.ActiveMatches(bob)
+	must(t, err)
+	if ok {
+		t.Fatal("expected mismatch for bob")
+	}
+
+	// Existing fallback file with different account -> false.
+	must(t, os.WriteFile(s.Cfg.FileTargets[0], payload(bob, "b1"), 0o600))
+	ok, err = s.ActiveMatches(alice)
+	must(t, err)
+	if ok {
+		t.Fatal("divergent fallback file must make ActiveMatches false")
+	}
+
+	// Existing fallback file aligned -> true.
+	must(t, os.WriteFile(s.Cfg.FileTargets[0], payload(alice, "a1"), 0o600))
+	ok, err = s.ActiveMatches("Alice@Example.com")
+	must(t, err)
+	if !ok {
+		t.Fatal("aligned keychain and fallback file must match")
+	}
+
+	// Keychain error -> false, err.
+	kc.getErr = errors.New("keychain locked")
+	ok, err = s.ActiveMatches(alice)
+	if err == nil || ok {
+		t.Fatalf("got (%v, %v), want (false, error)", ok, err)
 	}
 }

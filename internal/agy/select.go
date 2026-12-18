@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Resolve uses the same one-based ordering as list. Never guess on a tie,
@@ -23,7 +24,7 @@ func (s *Store) Resolve(selector string) (string, error) {
 		}
 		return ps[n-1].Email, nil
 	}
-	if q == "next" {
+	if q == "next" || q == "other" {
 		c, err := s.Active()
 		if err != nil {
 			return "", err
@@ -61,8 +62,13 @@ func checkLabel(idx *index, email, label string) error {
 	if label == "" {
 		return nil
 	}
-	if _, err := strconv.Atoi(label); err == nil || strings.EqualFold(label, "next") || strings.ContainsAny(label, "@\r\n\t") {
-		return fmt.Errorf("choose a label other than a number, email or next")
+	if _, err := strconv.Atoi(label); err == nil ||
+		strings.EqualFold(label, "next") ||
+		strings.EqualFold(label, "other") ||
+		strings.EqualFold(label, "auto") ||
+		strings.ContainsRune(label, '@') ||
+		strings.IndexFunc(label, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("choose a label other than a number, email, next, other or auto")
 	}
 	for other, p := range idx.Profiles {
 		if other != email && strings.EqualFold(p.Label, label) {

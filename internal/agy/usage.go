@@ -6,8 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"sort"
+	"strings"
 	"time"
 )
+
+// ExhaustedThreshold is the remaining fraction at or below which a quota bucket is treated as out of quota.
+const ExhaustedThreshold = 0.01
 
 // Cache only the display fields, never the entire response or diagnostic text.
 type Usage struct {
@@ -20,6 +25,54 @@ type Limit struct {
 	Window    string    `json:"window"`
 	Remaining float64   `json:"remaining_fraction"`
 	Reset     time.Time `json:"reset_time,omitzero"`
+}
+
+// Exhausted reports whether at least one unreset quota bucket is at or below ExhaustedThreshold.
+func (u *Usage) Exhausted(now time.Time) bool {
+	if u == nil {
+		return false
+	}
+	for _, l := range u.Limits {
+		if l.Remaining <= ExhaustedThreshold && (l.Reset.IsZero() || now.Before(l.Reset)) {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveLowest returns the lowest effective remaining fraction across buckets,
+// treating buckets whose reset time has passed as 1.0.
+func (u *Usage) EffectiveLowest(now time.Time) (float64, bool) {
+	if u == nil || len(u.Limits) == 0 {
+		return 0, false
+	}
+	low := 1.0
+	for i, l := range u.Limits {
+		eff := l.Remaining
+		if !l.Reset.IsZero() && !now.Before(l.Reset) {
+			eff = 1.0
+		}
+		if i == 0 || eff < low {
+			low = eff
+		}
+	}
+	return low, true
+}
+
+// NextReset returns the earliest future reset time among exhausted buckets, or zero if none.
+func (u *Usage) NextReset(now time.Time) time.Time {
+	if u == nil {
+		return time.Time{}
+	}
+	var earliest time.Time
+	for _, l := range u.Limits {
+		if l.Remaining <= ExhaustedThreshold && !l.Reset.IsZero() && now.Before(l.Reset) {
+			if earliest.IsZero() || l.Reset.Before(earliest) {
+				earliest = l.Reset
+			}
+		}
+	}
+	return earliest
 }
 
 func parseUsage(data []byte) (*Usage, error) {
@@ -85,7 +138,12 @@ func (s *Store) RefreshUsage() (string, *Usage, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "agy", "usage", "--json").Output()
+	var out []byte
+	if s.UsageCmd != nil {
+		out, err = s.UsageCmd(ctx)
+	} else {
+		out, err = exec.CommandContext(ctx, "agy", "usage", "--json").Output()
+	}
 	if err != nil {
 		return "", nil, fmt.Errorf("agy usage --json failed: %w", err)
 	}
@@ -117,4 +175,93 @@ func (s *Store) RefreshUsage() (string, *Usage, error) {
 		}
 	}
 	return email, u, nil
+}
+
+// Candidates returns saved profiles other than excludeEmail ordered for automatic failover.
+func (s *Store) Candidates(excludeEmail string, now time.Time) ([]Profile, error) {
+	ps, err := s.Profiles()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Profile, 0, len(ps))
+	for _, p := range ps {
+		if !strings.EqualFold(p.Email, excludeEmail) {
+			out = append(out, p)
+		}
+	}
+	eff := func(u *Usage) float64 {
+		if v, ok := u.EffectiveLowest(now); ok {
+			return v
+		}
+		return 0.5
+	}
+	exhausted := func(p Profile) bool {
+		return p.Usage != nil && p.Usage.Exhausted(now)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		xa, xb := exhausted(a), exhausted(b)
+		if xa != xb {
+			return !xa
+		}
+		if !xa {
+			ea, eb := eff(a.Usage), eff(b.Usage)
+			if ea != eb {
+				return ea > eb
+			}
+			return a.Email < b.Email
+		}
+		ra, rb := a.Usage.NextReset(now), b.Usage.NextReset(now)
+		if !ra.IsZero() && !rb.IsZero() {
+			if !ra.Equal(rb) {
+				return ra.Before(rb)
+			}
+			return a.Email < b.Email
+		}
+		if !ra.IsZero() != !rb.IsZero() {
+			return !ra.IsZero()
+		}
+		return a.Email < b.Email
+	})
+	return out, nil
+}
+
+// SwitchAuto switches to the best saved account other than excludeEmail that has live remaining quota.
+func (s *Store) SwitchAuto(excludeEmail string) (string, *Usage, error) {
+	cs, err := s.Candidates(excludeEmail, time.Now())
+	if err != nil {
+		return "", nil, err
+	}
+	if len(cs) == 0 {
+		return "", nil, errors.New("no other saved accounts available")
+	}
+	var (
+		earliest time.Time
+		lastErr  error
+	)
+	for _, p := range cs {
+		if _, err := s.Use(p.Email); err != nil {
+			lastErr = err
+			continue
+		}
+		email, u, err := s.RefreshUsage()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		now := time.Now()
+		if !u.Exhausted(now) {
+			return email, u, nil
+		}
+		if r := u.NextReset(now); !r.IsZero() && (earliest.IsZero() || r.Before(earliest)) {
+			earliest = r
+		}
+	}
+	if lastErr == nil {
+		if !earliest.IsZero() {
+			return "", nil, fmt.Errorf("all saved accounts are out of quota (earliest reset %s)", earliest.Local().Format(TimeLayout))
+		}
+		return "", nil, errors.New("all saved accounts are out of quota")
+	}
+	return "", nil, fmt.Errorf("no saved account with available quota: %w", lastErr)
 }

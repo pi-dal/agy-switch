@@ -2,14 +2,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 
 	"github.com/pi-dal/agy-switch/internal/agy"
+	"github.com/pi-dal/agy-switch/internal/sessions"
 	"github.com/pi-dal/agy-switch/internal/tui"
 )
 
@@ -23,17 +27,19 @@ usage:
   agy-switch list [--json]       list accounts (* = active)
   agy-switch status [--json]     show current login, saved accounts and cached quota
   agy-switch save [--json]       save the current login
-  agy-switch use ACCOUNT [--json] switch to a saved account
+  agy-switch use [--no-restart] ACCOUNT [--json]  switch to a saved account
   agy-switch label ACCOUNT [TEXT] [--json] set or clear a label
   agy-switch rm ACCOUNT [--json]  forget a saved account
   agy-switch usage [--cached] [--json]  check current quota or show all saved readings
-  agy-switch start [AGY ARGS]    launch agy with restart support
-  agy-switch run ACCOUNT [AGY ARGS]  switch then launch agy
-  agy-switch restart ACCOUNT     resume this conversation on normal exit from agy
+  agy-switch start [AGY ARGS]    launch supervised agy with automatic quota failover
+  agy-switch run ACCOUNT [AGY ARGS]  switch then launch supervised agy
+  agy-switch resume [ACCOUNT] [AGY ARGS]  switch and resume last conversation in current dir
+  agy-switch restart [ACCOUNT]   switch account on exit (or immediately outside start/run)
+  agy-switch ACCOUNT [AGY ARGS]  shorthand for agy-switch run ACCOUNT [AGY ARGS]
   agy-switch version             print the version
 
-ACCOUNT is an email, label, unique prefix, list number or next.
-Use --exact before ACCOUNT to require an exact saved email.
+ACCOUNT is an email, label, unique prefix, list number, next, other, or auto.
+Use --exact before ACCOUNT on use, label, or rm to require an exact saved email.
 `
 
 var invalidArgs = errors.New("invalid arguments")
@@ -51,6 +57,9 @@ func accountFlags(args []string) (rest []string, asJSON bool) {
 	rest = []string{args[0]}
 	for i, arg := range args[1:] {
 		if arg == "--" {
+			if args[0] == "use" {
+				return append(rest, args[i+1:]...), asJSON
+			}
 			return append(rest, args[i+2:]...), asJSON
 		}
 		if arg == "--json" {
@@ -88,21 +97,62 @@ func main() {
 	}
 }
 
+type cli struct {
+	store   *agy.Store
+	syncer  *sessions.Syncer
+	stdout  io.Writer
+	stderr  io.Writer
+	session sessionOptions
+}
+
+func (c *cli) out() io.Writer {
+	if c.stdout != nil {
+		return c.stdout
+	}
+	return os.Stdout
+}
+
+func (c *cli) errOut() io.Writer {
+	if c.stderr != nil {
+		return c.stderr
+	}
+	return os.Stderr
+}
+
+func (c *cli) getSyncer(s *agy.Store) *sessions.Syncer {
+	if c.syncer == nil {
+		c.syncer = sessions.New(s)
+	}
+	if c.syncer.Store == nil {
+		c.syncer.Store = s
+	}
+	return c.syncer
+}
+
 func run(args []string, asJSON bool) error {
+	app := &cli{stdout: os.Stdout, stderr: os.Stderr}
+	return app.run(args, asJSON)
+}
+
+func (c *cli) run(args []string, asJSON bool) error {
 	if len(args) == 1 {
 		switch args[0] {
 		case "version", "--version":
-			fmt.Println("agy-switch", version)
+			fmt.Fprintln(c.out(), "agy-switch", version)
 			return nil
 		case "-h", "--help", "help":
-			fmt.Print(usage)
+			fmt.Fprint(c.out(), usage)
 			return nil
 		}
 	}
 	if runtime.GOOS != "darwin" {
 		return errors.New("only macOS is supported (agy keeps credentials in the Keychain)")
 	}
-	s := agy.New()
+	s := c.store
+	if s == nil {
+		s = agy.New()
+		c.store = s
+	}
 	if len(args) == 0 {
 		return tui.Run(s)
 	}
@@ -110,32 +160,106 @@ func run(args []string, asJSON bool) error {
 	switch cmd {
 	case "status", "list", "ls", "usage":
 		if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") && !asJSON {
-			fmt.Print(usage)
+			fmt.Fprint(c.out(), usage)
 			return nil
 		}
 		if cmd == "usage" {
 			if len(args) == 0 {
-				return usageReport(s, false, asJSON)
+				return usageReport(c.out(), s, false, asJSON)
 			}
 			if len(args) == 1 && args[0] == "--cached" {
-				return usageReport(s, true, asJSON)
+				return usageReport(c.out(), s, true, asJSON)
 			}
 			break
 		}
 		if len(args) != 0 {
 			break
 		}
-		return listAccounts(s, cmd == "status", asJSON)
+		return listAccounts(c.out(), s, cmd == "status", asJSON)
 	case "save":
 		if len(args) != 0 {
 			break
 		}
-		c, err := s.SaveActive()
+		cred, err := s.SaveActive()
 		if err != nil {
 			return err
 		}
-		return accountResult(asJSON, "saved", c.Email)
-	case "use", "rm", "remove", "label":
+		return accountResult(c.out(), asJSON, "saved", cred.Email)
+	case "_sync-sessions":
+		if len(args) != 1 || args[0] == "" {
+			break
+		}
+		return c.getSyncer(s).ReconcileAll(context.Background(), args[0])
+	case "use":
+		var exact, noRestart bool
+		for len(args) > 0 {
+			if args[0] == "--" {
+				args = args[1:]
+				break
+			}
+			if args[0] == "--no-restart" {
+				noRestart = true
+				args = args[1:]
+				continue
+			}
+			if args[0] == "--exact" {
+				exact = true
+				args = args[1:]
+				continue
+			}
+			if strings.HasPrefix(args[0], "-") {
+				return invalidArgs
+			}
+			break
+		}
+		if len(args) != 1 || args[0] == "" {
+			break
+		}
+		selector := args[0]
+		var (
+			email string
+			err   error
+		)
+		if !exact && strings.EqualFold(selector, "auto") {
+			email, err = selectAndSwitchAccount(s, "auto")
+			if err != nil {
+				return err
+			}
+		} else {
+			email, err = s.Resolve(selector)
+			if err != nil {
+				return err
+			}
+			if exact && email != selector {
+				return errors.New("saved account changed, reopen the account list")
+			}
+			if _, err := s.Use(email); err != nil {
+				return err
+			}
+		}
+		var sum sessions.Summary
+		if !noRestart {
+			sum, _ = c.getSyncer(s).AfterSwitch(context.Background(), email)
+		}
+		if asJSON {
+			return json.NewEncoder(c.out()).Encode(map[string]any{
+				"email":     email,
+				"restarted": sum.Restarted,
+				"queued":    sum.Queued,
+			})
+		}
+		fmt.Fprintln(c.out(), "switched to", email)
+		if sum.Restarted > 0 && sum.Queued > 0 {
+			fmt.Fprintf(c.out(), "restarted %d agy session(s), %d syncing in background\n", sum.Restarted, sum.Queued)
+		} else if sum.Restarted > 0 {
+			fmt.Fprintf(c.out(), "restarted %d agy session(s)\n", sum.Restarted)
+		} else if sum.Queued > 0 {
+			fmt.Fprintf(c.out(), "syncing %d agy session(s) in background\n", sum.Queued)
+		} else if n := tui.RunningAgy(); n > 0 {
+			fmt.Fprintf(c.out(), "note: %d running agy session(s) keep their current account until restarted\n", n)
+		}
+		return nil
+	case "rm", "remove", "label":
 		exact := len(args) > 0 && args[0] == "--exact"
 		if exact {
 			args = args[1:]
@@ -151,21 +275,11 @@ func run(args []string, asJSON bool) error {
 			return errors.New("saved account changed, reopen the account list")
 		}
 		switch cmd {
-		case "use":
-			if _, err := s.Use(email); err != nil {
-				return err
-			}
-			if err := accountResult(asJSON, "switched to", email); err != nil || asJSON {
-				return err
-			}
-			if n := tui.RunningAgy(); n > 0 {
-				fmt.Printf("note: %d running agy session(s) keep their current account until restarted\n", n)
-			}
 		case "rm", "remove":
 			if err := s.Remove(email); err != nil {
 				return err
 			}
-			return accountResult(asJSON, "forgot", email)
+			return accountResult(c.out(), asJSON, "forgot", email)
 		case "label":
 			label := ""
 			if len(args) == 2 {
@@ -174,27 +288,38 @@ func run(args []string, asJSON bool) error {
 			if err := s.SetLabel(email, label); err != nil {
 				return err
 			}
-			return accountResult(asJSON, "labelled", email)
+			return accountResult(c.out(), asJSON, "labelled", email)
 		}
 		return nil
 	case "start":
-		return supervise(s, "", args)
+		return c.supervise("", args)
 	case "run":
 		if len(args) > 0 && args[0] != "" {
-			return supervise(s, args[0], args[1:])
+			return c.supervise(args[0], args[1:])
 		}
+	case "resume":
+		return c.resume(args)
 	case "restart":
+		if len(args) == 0 {
+			return c.requestRestart("")
+		}
 		if len(args) == 1 {
-			return requestRestart(s, args[0])
+			return c.requestRestart(args[0])
+		}
+	default:
+		if !asJSON && !strings.HasPrefix(cmd, "-") {
+			if email, err := s.Resolve(cmd); err == nil {
+				return c.supervise(email, args)
+			}
 		}
 	}
 	return invalidArgs
 }
 
-func accountResult(asJSON bool, verb, email string) error {
+func accountResult(w io.Writer, asJSON bool, verb, email string) error {
 	if asJSON {
-		return json.NewEncoder(os.Stdout).Encode(map[string]string{"email": email})
+		return json.NewEncoder(w).Encode(map[string]string{"email": email})
 	}
-	fmt.Println(verb, email)
+	fmt.Fprintln(w, verb, email)
 	return nil
 }
