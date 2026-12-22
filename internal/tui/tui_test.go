@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -298,5 +299,122 @@ func TestRunningSessionsHeaderNotice(t *testing.T) {
 		if !strings.Contains(view, tc.want) {
 			t.Fatalf("running=%d: expected %q in view:\n%s", tc.running, tc.want, view)
 		}
+	}
+}
+
+func TestAddAccountFlowInTUI(t *testing.T) {
+	const (
+		alice = "alice@example.com"
+		carol = "carol@example.com"
+	)
+	m, s := newTestModel(t, alice)
+
+	var syncedEmails []string
+	m.afterSwitch = func(_ context.Context, email string) (sessions.Summary, error) {
+		syncedEmails = append(syncedEmails, email)
+		return sessions.Summary{Restarted: 1, Queued: 2}, nil
+	}
+	m.lookPath = func(string) (string, error) { return "/usr/bin/true", nil }
+
+	// 1. Press 'n', inspect confirmation prompt, then press 'esc' to cancel.
+	sendKey(t, m, 'n')
+	if m.mode != modeConfirmAdd {
+		t.Fatalf("mode after 'n' = %v, want modeConfirmAdd", m.mode)
+	}
+	promptView := ansi.Strip(m.View())
+	if !strings.Contains(promptView, "Add a Google account?") || !strings.Contains(promptView, "y browser login") {
+		t.Fatalf("expected add-account prompt in footer:\n%s", promptView)
+	}
+	sendKeyMsg(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if m.mode != modeList {
+		t.Fatalf("mode after esc = %v, want modeList", m.mode)
+	}
+
+	// 2. Press 'n' -> 'y' to complete browser sign-in as carol@example.com.
+	var capturedCmd *agy.SignInCommand
+	var doneCb func(error) tea.Msg
+	m.execSignIn = func(cmd *agy.SignInCommand, fn func(error) tea.Msg) tea.Cmd {
+		capturedCmd = cmd
+		doneCb = fn
+		return nil
+	}
+	sendKey(t, m, 'n')
+	sendKey(t, m, 'y')
+	if capturedCmd == nil || capturedCmd.NoBrowser || !capturedCmd.Logout || capturedCmd.PrevEmail != alice {
+		t.Fatalf("unexpected SignInCommand for 'y': %+v", capturedCmd)
+	}
+	if !m.execing {
+		t.Fatal("expected m.execing=true while agy login is running")
+	}
+	// Ticker must not start background polling while execing.
+	if _, tickCmd := m.Update(tickMsg{}); m.loading {
+		t.Fatalf("expected tickMsg not to trigger loadCmd while execing (cmd=%v)", tickCmd)
+	}
+
+	// Simulate agy logout + agy login writing carol@example.com, then returning to TUI.
+	if err := s.KC.Set("gemini", "antigravity", credRaw(t, carol, "tok-carol")); err != nil {
+		t.Fatal(err)
+	}
+	_, cmd := m.Update(doneCb(nil))
+	msgs := make(chan tea.Msg, 32)
+	enqueueCmd(msgs, cmd)
+	for m.busy != "" || m.loading {
+		msg := <-msgs
+		if _, isSpin := msg.(spinner.TickMsg); isSpin {
+			continue
+		}
+		_, next := m.Update(msg)
+		if m.busy != "" || m.loading {
+			enqueueCmd(msgs, next)
+		}
+	}
+
+	if m.execing {
+		t.Fatal("expected m.execing=false after addDoneMsg")
+	}
+	active, err := s.Active()
+	if err != nil || active == nil || active.Email != carol {
+		t.Fatalf("Store.Active() = %v, want %q", active, carol)
+	}
+	sel, ok := m.selected()
+	if !ok || sel.Email != carol {
+		t.Fatalf("selected account = %v, want %q", sel.Email, carol)
+	}
+	if len(syncedEmails) != 1 || syncedEmails[0] != carol {
+		t.Fatalf("afterSwitch calls = %v, want [%q]", syncedEmails, carol)
+	}
+	afterAddView := ansi.Strip(m.View())
+	if !strings.Contains(afterAddView, "Added "+carol+" · restarted 1, 2 syncing") {
+		t.Fatalf("expected added status in view:\n%s", afterAddView)
+	}
+
+	// 3. Press 'n' -> 'b' (--no-browser) and cancel with Ctrl+C (exit 130): restores carol.
+	capturedCmd = nil
+	sendKey(t, m, 'n')
+	sendKey(t, m, 'b')
+	if capturedCmd == nil || !capturedCmd.NoBrowser || capturedCmd.PrevEmail != carol {
+		t.Fatalf("unexpected SignInCommand for 'b': %+v", capturedCmd)
+	}
+	_ = s.KC.Delete("gemini", "antigravity")
+	intErr := exec.Command("/bin/sh", "-c", "exit 130").Run()
+	_, cmd = m.Update(doneCb(intErr))
+	enqueueCmd(msgs, cmd)
+	for m.busy != "" || m.loading {
+		msg := <-msgs
+		if _, isSpin := msg.(spinner.TickMsg); isSpin {
+			continue
+		}
+		_, next := m.Update(msg)
+		if m.busy != "" || m.loading {
+			enqueueCmd(msgs, next)
+		}
+	}
+	active, _ = s.Active()
+	if active == nil || active.Email != carol {
+		t.Fatalf("expected %q restored on Ctrl+C cancel, got %v", carol, active)
+	}
+	cancelView := ansi.Strip(m.View())
+	if !strings.Contains(cancelView, "Sign-in cancelled · restored "+carol) {
+		t.Fatalf("expected cancel status in view:\n%s", cancelView)
 	}
 }

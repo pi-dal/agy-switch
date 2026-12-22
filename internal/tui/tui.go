@@ -3,6 +3,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -56,6 +57,7 @@ const (
 	modeFilter
 	modeLabel
 	modeConfirmForget
+	modeConfirmAdd
 )
 
 type (
@@ -68,8 +70,13 @@ type (
 		note      string
 	}
 	opMsg struct {
-		text string
-		err  error
+		text  string
+		focus string
+		err   error
+	}
+	addDoneMsg struct {
+		prevEmail string
+		err       error
 	}
 	tickMsg  struct{}
 	clearMsg int
@@ -78,6 +85,8 @@ type (
 type model struct {
 	store       *agy.Store
 	afterSwitch func(ctx context.Context, email string) (sessions.Summary, error)
+	lookPath    func(string) (string, error)
+	execSignIn  func(cmd *agy.SignInCommand, fn func(error) tea.Msg) tea.Cmd
 	keys        keyMap
 	help        help.Model
 	spin        spinner.Model
@@ -86,16 +95,18 @@ type model struct {
 	width, height int
 	loaded        bool
 	loading       bool
+	execing       bool
 
 	active    *agy.Credential
 	activeErr error
 	profiles  []agy.Profile
 	running   int
 
-	sel    int
-	filter string
-	mode   mode
-	target string // account a prompt refers to
+	sel       int
+	focusNext string
+	filter    string
+	mode      mode
+	target    string // account a prompt refers to
 
 	busy      string
 	status    string
@@ -122,11 +133,15 @@ func newModel(s *agy.Store) *model {
 	return &model{
 		store:       s,
 		afterSwitch: sessions.New(s).AfterSwitch,
-		keys:        newKeys(),
-		help:        h,
-		spin:        sp,
-		input:       in,
-		loading:     true,
+		lookPath:    exec.LookPath,
+		execSignIn: func(cmd *agy.SignInCommand, fn func(error) tea.Msg) tea.Cmd {
+			return tea.Exec(cmd, fn)
+		},
+		keys:    newKeys(),
+		help:    h,
+		spin:    sp,
+		input:   in,
+		loading: true,
 	}
 }
 
@@ -168,7 +183,15 @@ func (m *model) run(busy string, fn func() (string, error)) tea.Cmd {
 	m.busy = busy
 	return tea.Batch(m.spin.Tick, func() tea.Msg {
 		text, err := fn()
-		return opMsg{text, err}
+		return opMsg{text: text, err: err}
+	})
+}
+
+func (m *model) runFocus(busy string, fn func() (string, string, error)) tea.Cmd {
+	m.busy = busy
+	return tea.Batch(m.spin.Tick, func() tea.Msg {
+		text, focus, err := fn()
+		return opMsg{text: text, focus: focus, err: err}
 	})
 }
 
@@ -239,6 +262,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setStatus(msg.err.Error(), true)
 		}
 		m.profiles = msg.profiles
+		if m.focusNext != "" {
+			for i, p := range m.visible() {
+				if strings.EqualFold(p.Email, m.focusNext) {
+					m.sel = i
+					break
+				}
+			}
+			m.focusNext = ""
+		}
 		m.clampSel()
 		if msg.activeErr != nil {
 			return m, m.setStatus(msg.activeErr.Error(), true)
@@ -249,7 +281,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if !m.loading && m.busy == "" {
+		if !m.loading && m.busy == "" && !m.execing {
 			m.loading = true
 			return m, tea.Batch(m.loadCmd(), tick())
 		}
@@ -266,7 +298,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case opMsg:
 		m.busy = ""
 		m.loading = true
+		if msg.focus != "" {
+			m.focusNext = msg.focus
+		}
 		return m, m.afterOp(msg)
+
+	case addDoneMsg:
+		m.execing = false
+		return m, m.completeAdd(msg)
 
 	case clearMsg:
 		if int(msg) == m.statusSeq {
@@ -340,6 +379,19 @@ func (m *model) onKey(msg tea.KeyMsg) tea.Cmd {
 			return "Forgot " + email, m.store.Remove(email)
 		})
 
+	case modeConfirmAdd:
+		m.mode = modeList
+		var noBrowser bool
+		switch msg.String() {
+		case "y":
+			noBrowser = false
+		case "b":
+			noBrowser = true
+		default:
+			return m.setStatus("Cancelled add account", false)
+		}
+		return m.startAdd(noBrowser)
+
 	}
 
 	// modeList
@@ -397,6 +449,9 @@ func (m *model) onKey(msg tea.KeyMsg) tea.Cmd {
 			email, _, err := m.store.RefreshUsage()
 			return "Updated quota for " + email, err
 		})
+	case key.Matches(msg, k.Add):
+		m.mode = modeConfirmAdd
+		return nil
 	case key.Matches(msg, k.Save):
 		return m.run("Saving the current login", func() (string, error) {
 			c, err := m.store.SaveActive()
@@ -436,6 +491,72 @@ func (m *model) move(msg tea.KeyMsg) {
 	m.clampSel()
 }
 
+func formatSyncStatus(prefix string, sum sessions.Summary) string {
+	switch {
+	case sum.Restarted > 0 && sum.Queued > 0:
+		return fmt.Sprintf("%s · restarted %d, %d syncing", prefix, sum.Restarted, sum.Queued)
+	case sum.Restarted > 0:
+		return fmt.Sprintf("%s · restarted %d session(s)", prefix, sum.Restarted)
+	case sum.Queued > 0:
+		return fmt.Sprintf("%s · syncing %d session(s)", prefix, sum.Queued)
+	default:
+		return prefix
+	}
+}
+
+func (m *model) startAdd(noBrowser bool) tea.Cmd {
+	cmd, err := m.store.PrepareSignIn(m.lookPath, noBrowser)
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return m.setStatus("agy CLI not found in PATH", true)
+		}
+		return m.setStatus(err.Error(), true)
+	}
+	m.execing = true
+	prev := cmd.PrevEmail
+	execFn := m.execSignIn
+	if execFn == nil {
+		execFn = func(c *agy.SignInCommand, fn func(error) tea.Msg) tea.Cmd {
+			return tea.Exec(c, fn)
+		}
+	}
+	return execFn(cmd, func(runErr error) tea.Msg {
+		return addDoneMsg{prevEmail: prev, err: runErr}
+	})
+}
+
+func (m *model) completeAdd(done addDoneMsg) tea.Cmd {
+	store, afterSwitch := m.store, m.afterSwitch
+	m.clearFilter()
+	return m.runFocus("Finishing sign-in", func() (string, string, error) {
+		res, err := store.CompleteSignIn(done.prevEmail, done.err)
+		if err != nil {
+			return "", res.Email, err
+		}
+		switch res.Outcome {
+		case agy.SignInCancelled:
+			if res.Email != "" {
+				return "Sign-in cancelled · restored " + res.Email, res.Email, nil
+			}
+			return "Sign-in cancelled", "", nil
+		case agy.SignInUpdated:
+			prefix := "Updated login for " + res.Email
+			if !strings.EqualFold(res.Email, res.PrevEmail) && afterSwitch != nil {
+				sum, _ := afterSwitch(context.Background(), res.Email)
+				return formatSyncStatus(prefix, sum), res.Email, nil
+			}
+			return prefix, res.Email, nil
+		default:
+			prefix := "Added " + res.Email
+			if !strings.EqualFold(res.Email, res.PrevEmail) && afterSwitch != nil {
+				sum, _ := afterSwitch(context.Background(), res.Email)
+				return formatSyncStatus(prefix, sum), res.Email, nil
+			}
+			return prefix, res.Email, nil
+		}
+	})
+}
+
 func (m *model) switchTo(email string) tea.Cmd {
 	if m.isActive(email) {
 		return m.setStatus(email+" is already the active account", false)
@@ -450,16 +571,7 @@ func (m *model) switchTo(email string) tea.Cmd {
 		if afterSwitch != nil {
 			sum, _ = afterSwitch(context.Background(), c.Email)
 		}
-		switch {
-		case sum.Restarted > 0 && sum.Queued > 0:
-			return fmt.Sprintf("Switched to %s · restarted %d, %d syncing", c.Email, sum.Restarted, sum.Queued), nil
-		case sum.Restarted > 0:
-			return fmt.Sprintf("Switched to %s · restarted %d session(s)", c.Email, sum.Restarted), nil
-		case sum.Queued > 0:
-			return fmt.Sprintf("Switched to %s · syncing %d session(s)", c.Email, sum.Queued), nil
-		default:
-			return "Switched to " + c.Email, nil
-		}
+		return formatSyncStatus("Switched to "+c.Email, sum), nil
 	})
 }
 
@@ -503,7 +615,7 @@ func (m *model) headerView(w int) string {
 	case !m.loaded:
 		line2 = sMuted.Render("Signed in as …")
 	case m.active == nil:
-		line2 = sMuted.Render("Signed in as ") + sWarn.Render("nobody") + sMuted.Render(" · run agy login to sign in")
+		line2 = sMuted.Render("Signed in as ") + sWarn.Render("nobody") + sMuted.Render(" · press n to sign in")
 	default:
 		line2 = sMuted.Render("Signed in as ") + sGood.Bold(true).Render(m.active.Email)
 	}
@@ -552,8 +664,7 @@ func (m *model) listLines(w, h int) []string {
 	case len(m.profiles) == 0:
 		return append(lines,
 			sMuted.Render("No saved accounts yet."),
-			sMuted.Render("Accounts you sign in to in agy are saved here"),
-			sMuted.Render("automatically. Run agy login to sign in."))
+			sMuted.Render("Press n to sign in with Google, or run agy-switch add."))
 	case len(vis) == 0:
 		return append(lines, sMuted.Render(fmt.Sprintf("Nothing matches “%s”. Press esc to clear the filter.", m.filter)))
 	}
@@ -663,6 +774,12 @@ func (m *model) footerView(w int) string {
 		line = sMuted.Render("Label for "+m.target+": ") + m.input.View() + sMuted.Render("   enter save · esc cancel")
 	case modeConfirmForget:
 		line = sWarn.Render("Forget "+m.target+"?") + sMuted.Render("  y removes its saved login · other keys keep it")
+	case modeConfirmAdd:
+		prompt := "Add a Google account?"
+		if m.active == nil {
+			prompt = "Sign in with Google?"
+		}
+		line = sWarn.Render(prompt) + sMuted.Render("  y browser login · b paste code (--no-browser) · other keys cancel")
 	default:
 		switch {
 		case m.status == "":

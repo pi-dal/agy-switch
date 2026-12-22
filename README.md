@@ -10,9 +10,8 @@ Use the [menu bar app](#menu-bar-app), the interactive terminal UI or a shell co
 
 ```sh
 brew install pi-dal/tap/agy-switch
-agy-switch                       # interactive TUI
-agy login                        # sign in with the official agy CLI
-agy-switch save                  # archive the current agy login
+agy-switch                       # interactive TUI (press n to add an account)
+agy-switch add [--no-browser]    # archive current login, sign in with agy, save & sync
 agy-switch list [--json]         # * marks the active account
 agy-switch label 1 work          # use a short name, omit it to clear
 agy-switch use [--no-restart] work  # or next / other / auto
@@ -26,10 +25,10 @@ Ambiguous matches fail. New labels must be unique, ignoring case. Numbers, `next
 
 Switching accounts in Agy Switch Bar, the TUI, or `agy-switch use [--no-restart] ACCOUNT` automatically restarts running Herdr `agy` sessions (and supervised `agy-switch start`/`run` sessions) onto the new account on their existing conversations (`--conversation=ID`), preserving launch flags (`--dangerously-skip-permissions`, `--model`, `--effort`, `--add-dir`, etc.). Focused idle Herdr `agy` panes restart immediately, background idle panes roll smoothly in the background, and `working` Herdr panes finish their active turn before restarting (`herdr agent wait`). Pass `--no-restart` to switch only future sessions.
 
-TUI keys include `enter` switch, `1-9` switch by visible number, `e` label, `d` forget,
-`s` save, `/` filter, `r` refresh, `u` check quota, `?` all keys and `q` quit.
+TUI keys include `enter` switch, `1-9` switch by visible number, `n` add account, `e` label,
+`d` forget, `s` save, `/` filter, `r` refresh, `u` check quota, `?` all keys and `q` quit.
 
-Use `agy login` or `agy login --no-browser` to sign in. To change accounts manually, save your current login first, then use `agy logout` and `agy login`. Run `agy-switch save` after signing in. The TUI also picks up new accounts automatically every three seconds.
+To add a Google account, press `n` in the TUI (`y` opens browser sign-in, `b` uses `--no-browser` code paste) or run `agy-switch add [--no-browser] [--no-restart]`. Both archive the current login first, run official `agy logout` + `agy login`, restore the previous login if you cancel with `Ctrl+C`, and save the new login automatically. You can also run `agy login` manually and save with `agy-switch save` (the TUI picks up new accounts automatically every three seconds).
 
 ## Menu bar app
 

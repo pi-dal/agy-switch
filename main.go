@@ -24,6 +24,7 @@ const usage = `agy-switch: switch the Google account used by agy (Antigravity CL
 
 usage:
   agy-switch                     interactive TUI
+  agy-switch add [--no-browser] [--no-restart]  sign in and save a Google account
   agy-switch list [--json]       list accounts (* = active)
   agy-switch status [--json]     show current login, saved accounts and cached quota
   agy-switch save [--json]       save the current login
@@ -98,11 +99,20 @@ func main() {
 }
 
 type cli struct {
-	store   *agy.Store
-	syncer  *sessions.Syncer
-	stdout  io.Writer
-	stderr  io.Writer
-	session sessionOptions
+	store    *agy.Store
+	syncer   *sessions.Syncer
+	lookPath func(string) (string, error)
+	stdin    io.Reader
+	stdout   io.Writer
+	stderr   io.Writer
+	session  sessionOptions
+}
+
+func (c *cli) in() io.Reader {
+	if c.stdin != nil {
+		return c.stdin
+	}
+	return os.Stdin
 }
 
 func (c *cli) out() io.Writer {
@@ -176,6 +186,25 @@ func (c *cli) run(args []string, asJSON bool) error {
 			break
 		}
 		return listAccounts(c.out(), s, cmd == "status", asJSON)
+	case "add":
+		if asJSON {
+			break
+		}
+		var noBrowser, noRestart bool
+		for _, a := range args {
+			switch a {
+			case "--no-browser":
+				noBrowser = true
+			case "--no-restart":
+				noRestart = true
+			case "-h", "--help":
+				fmt.Fprint(c.out(), usage)
+				return nil
+			default:
+				return invalidArgs
+			}
+		}
+		return c.addAccount(noBrowser, noRestart)
 	case "save":
 		if len(args) != 0 {
 			break
@@ -249,15 +278,7 @@ func (c *cli) run(args []string, asJSON bool) error {
 			})
 		}
 		fmt.Fprintln(c.out(), "switched to", email)
-		if sum.Restarted > 0 && sum.Queued > 0 {
-			fmt.Fprintf(c.out(), "restarted %d agy session(s), %d syncing in background\n", sum.Restarted, sum.Queued)
-		} else if sum.Restarted > 0 {
-			fmt.Fprintf(c.out(), "restarted %d agy session(s)\n", sum.Restarted)
-		} else if sum.Queued > 0 {
-			fmt.Fprintf(c.out(), "syncing %d agy session(s) in background\n", sum.Queued)
-		} else if n := tui.RunningAgy(); n > 0 {
-			fmt.Fprintf(c.out(), "note: %d running agy session(s) keep their current account until restarted\n", n)
-		}
+		c.printSyncSummary(sum, noRestart)
 		return nil
 	case "rm", "remove", "label":
 		exact := len(args) > 0 && args[0] == "--exact"
@@ -314,6 +335,56 @@ func (c *cli) run(args []string, asJSON bool) error {
 		}
 	}
 	return invalidArgs
+}
+
+func (c *cli) printSyncSummary(sum sessions.Summary, noRestart bool) {
+	if sum.Restarted > 0 && sum.Queued > 0 {
+		fmt.Fprintf(c.out(), "restarted %d agy session(s), %d syncing in background\n", sum.Restarted, sum.Queued)
+	} else if sum.Restarted > 0 {
+		fmt.Fprintf(c.out(), "restarted %d agy session(s)\n", sum.Restarted)
+	} else if sum.Queued > 0 {
+		fmt.Fprintf(c.out(), "syncing %d agy session(s) in background\n", sum.Queued)
+	} else if !noRestart {
+		if n := tui.RunningAgy(); n > 0 {
+			fmt.Fprintf(c.out(), "note: %d running agy session(s) keep their current account until restarted\n", n)
+		}
+	}
+}
+
+func (c *cli) addAccount(noBrowser, noRestart bool) error {
+	s := c.store
+	cmd, err := s.PrepareSignIn(c.lookPath, noBrowser)
+	if err != nil {
+		return err
+	}
+	cmd.SetStdin(c.in())
+	cmd.SetStdout(c.out())
+	cmd.SetStderr(c.errOut())
+	runErr := cmd.Run()
+	res, err := s.CompleteSignIn(cmd.PrevEmail, runErr)
+	if err != nil {
+		return err
+	}
+	if res.Outcome == agy.SignInCancelled {
+		if res.Email != "" {
+			return fmt.Errorf("sign-in cancelled; restored %s", res.Email)
+		}
+		return errors.New("sign-in cancelled")
+	}
+	verb := "added"
+	if res.Outcome == agy.SignInUpdated {
+		verb = "updated"
+	}
+	fmt.Fprintln(c.out(), verb, res.Email)
+	var sum sessions.Summary
+	changed := !strings.EqualFold(res.Email, res.PrevEmail)
+	if !noRestart && changed {
+		sum, _ = c.getSyncer(s).AfterSwitch(context.Background(), res.Email)
+	}
+	if changed {
+		c.printSyncSummary(sum, noRestart)
+	}
+	return nil
 }
 
 func accountResult(w io.Writer, asJSON bool, verb, email string) error {
